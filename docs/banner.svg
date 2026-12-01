@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="StepGuide Studio banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#101a14"/>
+    </linearGradient>
+    <linearGradient id="tl" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2eae6a"/>
+      <stop offset="1" stop-color="#1d8a52"/>
+    </linearGradient>
+    <pattern id="cut" width="10" height="10" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+      <rect width="10" height="10" fill="#3a2626"/>
+      <rect width="4" height="10" fill="#d94b4b" opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="300" fill="url(#bg)"/>
+  <circle cx="1080" cy="40" r="220" fill="#1d8a52" opacity="0.08"/>
+  <circle cx="120" cy="280" r="180" fill="#2eae6a" opacity="0.06"/>
+
+  <!-- 标题区 -->
+  <text x="60" y="105" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif"
+        font-size="52" font-weight="700" fill="#ffffff">StepGuide Studio</text>
+  <text x="62" y="150" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif"
+        font-size="21" fill="#9fb3a8">本机运行的软件操作教程制作工具 —— 录屏剪辑 · AI 剪辑 · 一键成片</text>
+
+  <!-- 功能胶囊 -->
+  <g font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif" font-size="15">
+    <rect x="62"  y="176" rx="16" width="120" height="32" fill="#12261c" stroke="#2eae6a"/>
+    <text x="122" y="197" text-anchor="middle" fill="#7ee2ac">自动截图标注</text>
+    <rect x="196" y="176" rx="16" width="100" height="32" fill="#12261c" stroke="#2eae6a"/>
+    <text x="246" y="197" text-anchor="middle" fill="#7ee2ac">边讲边录</text>
+    <rect x="310" y="176" rx="16" width="110" height="32" fill="#12261c" stroke="#3c8cdc"/>
+    <text x="365" y="197" text-anchor="middle" fill="#9ec8f2">AI 自动剪辑</text>
+    <rect x="434" y="176" rx="16" width="110" height="32" fill="#12261c" stroke="#2eae6a"/>
+    <text x="489" y="197" text-anchor="middle" fill="#7ee2ac">一键成片</text>
+    <rect x="558" y="176" rx="16" width="120" height="32" fill="#12261c" stroke="#2eae6a"/>
+    <text x="618" y="197" text-anchor="middle" fill="#7ee2ac">导出 PPT/PDF</text>
+  </g>
+
+  <!-- 时间线招牌元素：绿=保留 / 红斜纹=剪掉的洞 / 蓝=变速 / 紫=镜头 -->
+  <g>
+    <rect x="62"  y="236" width="300" height="26" rx="5" fill="url(#tl)"/>
+    <rect x="362" y="236" width="120" height="26" rx="5" fill="url(#cut)" stroke="#d94b4b"/>
+    <rect x="482" y="236" width="260" height="26" rx="5" fill="url(#tl)"/>
+    <rect x="742" y="236" width="90"  height="26" rx="5" fill="#3c8cdc" opacity="0.85"/>
+    <rect x="832" y="236" width="180" height="26" rx="5" fill="url(#tl)"/>
+    <rect x="1012" y="222" width="46" height="54" rx="6" fill="#8e44ad" opacity="0.9"/>
+    <polygon points="1028,236 1042,249 1028,262" fill="#e8dcf5"/>
+    <!-- 播放头 -->
+    <line x1="500" y1="222" x2="500" y2="272" stroke="#ffffff" stroke-width="2.5"/>
+    <polygon points="494,216 506,216 500,226" fill="#ffffff"/>
+    <!-- 刻度 -->
+    <g stroke="#5a6b5f" stroke-width="1.5">
+      <line x1="62" y1="286" x2="62" y2="292"/><line x1="262" y1="286" x2="262" y2="292"/>
+      <line x1="462" y1="286" x2="462" y2="292"/><line x1="662" y1="286" x2="662" y2="292"/>
+      <line x1="862" y1="286" x2="862" y2="292"/><line x1="1062" y1="286" x2="1062" y2="292"/>
+    </g>
+    <g font-family="Consolas, monospace" font-size="12" fill="#5a6b5f">
+      <text x="55" y="278">0s</text><text x="255" y="278">10s</text><text x="455" y="278">20s</text>
+      <text x="655" y="278">30s</text><text x="855" y="278">40s</text><text x="1055" y="278">50s</text>
+    </g>
+  </g>
+</svg>

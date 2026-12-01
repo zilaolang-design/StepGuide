@@ -1,5 +1,9 @@
 # StepGuide Studio（v2.14-dev）
 
+<p align="center">
+  <img src="docs/banner.svg" width="100%" alt="StepGuide Studio：录屏剪辑 · AI 剪辑 · 一键成片"/>
+</p>
+
 > **这是新项目**，从 `StepGuide`（v2.13 发行版）分出来的**剪辑线**，
 > 目标：把 OpenScreen（`getopenscreen/openscreen`，MIT）的**剪辑编辑 + AI 编辑**
 > 移植进来，并用 StepGuide 独有的"结构化操作事件"把这件事做得比它更准
