@@ -1,0 +1,15 @@
+PySide6>=6.6
+mss>=9.0
+pynput>=1.7.6
+Pillow>=10.0
+python-pptx>=0.6.23
+reportlab>=4.0
+imageio>=2.31
+imageio-ffmpeg>=0.4.9
+numpy>=1.24
+sounddevice>=0.4.6
+soundcard>=0.3.8    # v2.14：系统声音（WASAPI 回环，cffi ABI 模式）
+
+# 录音转文字（离线中文识别）是可选增强，由 run.bat 单独尝试安装，装不上不影响录制/导出：
+#   .venv\Scripts\pip install vosk
+# vosk>=0.3.45
