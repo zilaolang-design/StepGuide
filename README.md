@@ -8,9 +8,10 @@
 > 拆解过程与结论见 **`docs/OPENSCREEN_PORT.md`**（含 33 个剪辑工具的语义表、
 > 双时间基模型、以及"清晰度到底赢在哪"的实测对照）。
 >
-> 当前进度：剪辑文档模型 `edits.py`、自动剪辑 `autocut.py`、AI 编辑代理
-> `ai_edit.py`、事件轨迹侧车 `cliptrack.py` 已完成并有量化回归；
-> **时间线 UI 与 EDL→ffmpeg 渲染还没做**（见文档第六节 P3/P4）。
+> 当前进度：**剪辑线 P0~P7 全部完成**——剪辑文档模型 `edits.py`（单时钟：源秒）、
+> 自动剪辑 `autocut.py`、AI 剪辑代理 `ai_edit.py`（只提案、采用才生效）、
+> 事件轨迹侧车 `cliptrack.py`、时间线 UI（拖选剪/变速/镜头/撤销重做/快捷键）、
+> EDL→ffmpeg 渲染（逐段 trim/atempo/zoompan）、一键成片，均有量化回归。
 
 一款**本机运行**的软件操作教程制作工具（对标 StepShot）：
 
@@ -1340,3 +1341,9 @@ python-pptx（PPT 导出，影片 + 音频对象）· reportlab（PDF 导出）�
 > 真实运行时主线程在 `app.exec()` 里会让出 GIL，所以这是测试环境独有的问题——
 > 涉及后台线程的等待请用 `app.processEvents() + time.sleep(0.02)` 循环
 > （见 `clips_record_e2e.py` 的 `wait()`）。
+
+## 许可证
+
+本项目以 **MIT License** 开源（见 `LICENSE`）。设计上借鉴了 OpenScreen
+（[getopenscreen/openscreen](https://github.com/getopenscreen/openscreen)，MIT），
+在此致谢；剪辑实现与本项目的"结构化操作事件"自动剪辑均为原创。
