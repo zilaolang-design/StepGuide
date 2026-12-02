@@ -627,7 +627,7 @@ class MainWindow(QMainWindow):
         t = QLabel("常规")
         t.setObjectName("SettingsTitle")
         lay.addWidget(t)
-        ver = QLabel("StepGuide 步骤宝 v2.13 · 本机离线运行，不联网、不上传任何数据")
+        ver = QLabel("StepGuide 步骤宝 v2.14 · 本机离线运行，不联网、不上传任何数据")
         ver.setObjectName("Hint")
         lay.addWidget(ver)
         self.chk_beep = QCheckBox("截图 / 抓拍时播放提示音")

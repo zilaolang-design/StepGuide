@@ -4,7 +4,7 @@
 #  由 安装.bat（ASCII 引导）调用
 # ------------------------------------------------------------
 $ErrorActionPreference = "Stop"
-$APPVER = "v2.13"
+$APPVER = "v2.14"
 
 $stage  = $PSScriptRoot
 $src    = Join-Path $stage "StepGuide"
