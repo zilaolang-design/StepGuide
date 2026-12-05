@@ -27,3 +27,6 @@ tests/*.bak
 .vscode/
 Thumbs.db
 .DS_Store
+
+# 测试副产物（layer_test 每次重生成）
+tests/sample/
