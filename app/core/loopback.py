@@ -24,18 +24,37 @@ import numpy as np
 
 from . import clicksfx
 
-try:                                   # 可选依赖：没装也能正常录屏
-    import soundcard as _sc
-except Exception:                      # pragma: no cover
-    _sc = None
-try:
-    import pyaudiowpatch as _pawp
-except Exception:                      # pragma: no cover
-    _pawp = None
-try:
-    import sounddevice as _sd
-except Exception:                      # pragma: no cover
-    _sd = None
+# 可选依赖延迟导入（v2.14 启动优化）：
+# soundcard 在导入时会做 WASAPI COM 初始化（实测 ~85ms，连带 numpy 共 ~450ms），
+# 而"系统声音"只占全部用户的一小部分。放在模块顶层会让每个用户都为它买单。
+# 真正要用时才 import，缓存结果；没装的可选依赖也不会在启动时探测。
+_SC_CACHE = {}
+_SC_LOADED = False
+
+
+def _lazy(mod_name):
+    """按名延迟导入可选依赖，返回模块或 None（每个模块只试一次）。"""
+    global _SC_LOADED
+    if mod_name in _SC_CACHE:
+        return _SC_CACHE[mod_name]
+    try:
+        m = __import__(mod_name)
+    except Exception:                  # pragma: no cover - 没装是正常降级
+        m = None
+    _SC_CACHE[mod_name] = m
+    return m
+
+
+def _sc():
+    return _lazy("soundcard")
+
+
+def _pawp():
+    return _lazy("pyaudiowpatch")
+
+
+def _sd():
+    return _lazy("sounddevice")
 
 RATE = 16000
 BLOCK = 1600
@@ -46,11 +65,12 @@ HINT_INSTALL = ("未检测到可用的回环采集后端；在 .venv 里执行 "
 
 def _sd_loopback_device():
     """sounddevice 里找立体声混音/loopback 输入，返回 (index, name) 或 None。"""
-    if _sd is None:
+    if _sd() is None:
         return None
     try:
-        apis = _sd.query_hostapis()
-        for i, d in enumerate(_sd.query_devices()):
+        sd = _sd()
+        apis = sd.query_hostapis()
+        for i, d in enumerate(sd.query_devices()):
             if int(d.get("max_input_channels", 0)) < 1:
                 continue
             name = str(d.get("name", ""))
@@ -73,10 +93,10 @@ def _probe_sd(idx) -> bool:
     禁用 / 驱动不支持时仍列在设备表里，直接开流才会报 Invalid device。
     探测阶段用回调模式试开一次（几毫秒），失败就不把它算作可用后端。
     """
-    if _sd is None:
+    if _sd() is None:
         return False
     try:
-        with _sd.InputStream(samplerate=RATE, channels=1, dtype="float32",
+        with _sd().InputStream(samplerate=RATE, channels=1, dtype="float32",
                              device=int(idx), blocksize=BLOCK,
                              callback=lambda *_a: None):
             pass
@@ -86,12 +106,13 @@ def _probe_sd(idx) -> bool:
 
 
 def _pawp_loopback_device():
-    if _pawp is None:
+    if _pawp() is None:
         return None
     try:
-        api = _pawp.get_host_api_info_by_type(_pawp.paWASAPI)
+        pawp = _pawp()
+        api = pawp.get_host_api_info_by_type(pawp.paWASAPI)
         for i in range(int(api.get("deviceCount", 0))):
-            d = _pawp.get_device_info_by_host_api_device_index(
+            d = pawp.get_device_info_by_host_api_device_index(
                 int(api["index"]), i)
             if int(d.get("maxInputChannels", 0)) > 0 and \
                     bool(d.get("isLoopbackDevice", False)):
@@ -103,9 +124,9 @@ def _pawp_loopback_device():
 
 def _pick_backend():
     """返回 (backend, detail)；没有可用后端返回 ("", 提示)。"""
-    if _sc is not None:
+    if _sc() is not None:
         try:
-            sp = _sc.default_speaker()
+            sp = _sc().default_speaker()
             if sp is not None:
                 return ("soundcard", str(getattr(sp, "name", "默认输出设备")))
         except Exception:
@@ -185,8 +206,11 @@ class LoopbackTap:
             self._close()
 
     def _pump_soundcard(self):
-        sp = _sc.default_speaker()
-        mic = _sc.get_microphone(id=str(sp.name), include_loopback=True)
+        sc = _sc()
+        if sc is None:                      # 延迟导入失败（没装/加载异常）
+            raise RuntimeError("soundcard 后端不可用")
+        sp = sc.default_speaker()
+        mic = sc.get_microphone(id=str(sp.name), include_loopback=True)
         with mic.recorder(samplerate=RATE, channels=1) as rec:
             while not self._stop.is_set():
                 data = rec.record(numframes=BLOCK)
@@ -201,7 +225,7 @@ class LoopbackTap:
         def _cb(indata, frames, _time_info, _status):
             self._write(indata)
 
-        with _sd.InputStream(samplerate=RATE, channels=1, dtype="float32",
+        with _sd().InputStream(samplerate=RATE, channels=1, dtype="float32",
                              device=dev[0], blocksize=BLOCK, callback=_cb):
             while not self._stop.is_set():
                 time.sleep(0.05)
@@ -211,9 +235,9 @@ class LoopbackTap:
         if not dev:
             self.error = "回环设备已消失"
             return
-        p = _pawp.PyAudio()
+        p = _pawp().PyAudio()
         try:
-            stream = p.open(format=_pawp.paFloat32, channels=1, rate=RATE,
+            stream = p.open(format=_pawp().paFloat32, channels=1, rate=RATE,
                             input=True, input_device_index=dev[0],
                             frames_per_buffer=BLOCK)
             try:
