@@ -325,8 +325,19 @@ def test_main_window():
               "全程录屏" in win.statusBar().currentMessage(),
               win.statusBar().currentMessage())
         win.editors.pop("guid-x", None)
+
+        # ---- 同时录屏激活原录屏工具条：暂停/继续/抓拍/新开项目 ----
+        test_clip_bar_controls(win)
     finally:
         win.close()
+        # 主窗口常驻的全局截图监听是 pynput 线程：进程退出前先停掉，
+        # 否则 os._exit 时 hook 线程还在遍历消息队列，偶发访问冲突（rc=139）
+        try:
+            ln = getattr(win, "_snap_listener", None)
+            if ln is not None:
+                ln.stop()
+        except Exception:
+            pass
 
 
 def test_editor_play_fallback():
@@ -382,6 +393,77 @@ def test_editor_play_fallback():
         edmod.QMessageBox.information = old_info
 
 
+def test_clip_bar_controls(win):
+    print("  -- 同时录屏激活原录屏工具条：暂停/继续/抓拍/新开项目 --")
+    win._mask_refresh_later = lambda *a, **k: None
+    win.engine.running = True
+    win.engine._guide = storage.Guide(name="工具条测试")
+    win.engine._session_clip = True
+    win.engine.clip.running = True     # 桩：不真开录，只让暂停/抓拍找到录像器
+    win._on_clip_state(True)
+    app.processEvents()
+    try:
+        check("计时条出现「暂停/继续」按钮", win.clip_bar.btn_pause.isVisible())
+        check("计时条出现「抓拍」按钮", win.clip_bar.btn_snap.isVisible())
+        check("计时条出现「新开项目」按钮", win.clip_bar.btn_new.isVisible())
+        check("提示写明暂停冻结计时", "暂停" in win.clip_bar._tip_text,
+              win.clip_bar._tip_text)
+
+        def click_pause():
+            win.clip_bar._last_toggle = 0.0   # 绕开连续点击防抖，测试不必 sleep
+            win.clip_bar.btn_pause.click()
+            app.processEvents()
+
+        click_pause()
+        check("点「暂停」→ 录像器画面与计时冻结", win.engine.clip.is_paused)
+        check("点「暂停」→ 截步骤也一起暂停", win.engine._manual_pause is True)
+        check("按钮变「继续」且提示同步",
+              win.clip_bar.btn_pause.text() == "继续"
+              and "已暂停" in win.clip_bar.tip.text())
+        check("统一暂停状态位为 True", win._session_paused is True)
+
+        click_pause()
+        check("点「继续」→ 录像器恢复", not win.engine.clip.is_paused)
+        check("点「继续」→ 截图引擎恢复", win.engine._manual_pause is False)
+        check("按钮变回「暂停」", win.clip_bar.btn_pause.text() == "暂停")
+
+        win._toggle_capture_pause()       # 教程悬浮条的暂停键
+        app.processEvents()
+        check("悬浮条暂停同步冻结录像并改计时条按钮",
+              win.engine.clip.is_paused
+              and win.clip_bar.btn_pause.text() == "继续")
+        win._toggle_capture_pause()
+        app.processEvents()
+        check("悬浮条继续同步恢复录像", not win.engine.clip.is_paused
+              and win.clip_bar.btn_pause.text() == "暂停")
+
+        shots, news = [], []
+        win._manual_shot = lambda: shots.append(1)
+        win._capture_new_project = lambda: news.append(1)
+        win.clip_bar.btn_snap.click()
+        app.processEvents()
+        check("「抓拍」按钮抓一步进当前教程", shots == [1])
+        win.clip_bar.btn_new.click()
+        app.processEvents()
+        check("「新开项目」复用教程流程", news == [1])
+        win.engine.clip.snap_ui_requested.emit()
+        check("clip_snap 快捷键也抓一步进教程", shots == [1, 1])
+
+        click_pause()                     # 暂停中点「结束」提前停录像
+        win._on_clip_state(False)
+        app.processEvents()
+        check("收尾复位：按钮隐藏 / 暂停态清空 / 截步骤恢复",
+              not win.clip_bar.btn_pause.isVisible()
+              and not win.clip_bar.btn_new.isVisible()
+              and not win.clip_bar.btn_snap.isVisible()
+              and win._session_paused is False
+              and win.engine._manual_pause is False)
+    finally:
+        win.engine.clip.running = False
+        win.engine._session_clip = False
+        win.engine.running = False
+
+
 def main():
     test_model()
     test_engine_session()
@@ -402,4 +484,4 @@ def main():
 if __name__ == "__main__":
     rc = main()
     sys.stdout.flush()
-    os._exit(rc)
+    sys.exit(rc)

@@ -272,6 +272,11 @@ class MainWindow(QMainWindow):
         self.engine.voice_hint.connect(
             lambda msg: self.statusBar().showMessage(msg, 8000))
         self.clip_bar.stop_requested.connect(self._stop_active_clip)
+        self.clip_bar.pause_requested.connect(self._on_clip_bar_pause)
+        self.clip_bar.new_project_requested.connect(
+            self._on_clip_bar_new_project)
+        self.engine.clip.snap_ui_requested.connect(self._on_session_snap_ui)
+        self._session_paused = False
         self.rec_lib.tick.connect(lambda s: self.clip_bar.set_elapsed(s, 0))
         self.rec_lib.finished.connect(self._on_lib_clip_done)
         self.rec_lib.failed.connect(self._on_lib_clip_failed)
@@ -2447,18 +2452,49 @@ class MainWindow(QMainWindow):
             self.engine._manual_capture()
 
     def _toggle_capture_pause(self):
-        """悬浮条「暂停/继续」：录制的暂停**只认这里**（v2.11）。
+        """悬浮条「暂停/继续」：与录屏计时条共用一个状态（v2.14）。
 
         以前鼠标悬停也会暂停，两套状态互相覆盖：点「继续」时鼠标必然还在条子上，
         悬停立刻又按住 → 用户看到的就是"点了没反应"。现在悬停只上报
         （`_on_toolbar_hover` 记一笔），防误记由引擎的 `hover_check` 兜底。
+        同时录屏时，暂停同时冻结截步骤与录像，两个工具条按钮保持同步。
         """
         if not self.engine.running:
             return
-        on = self.engine.toggle_manual_pause()
-        self.overlay.set_manual_paused(on)
+        self._set_session_pause(not getattr(self, "_session_paused", False))
+
+    def _on_clip_bar_pause(self, on):
+        """录屏计时条「暂停/继续」：把截图引擎和录像器一起冻结/恢复。"""
+        self._set_session_pause(on)
+
+    def _set_session_pause(self, on):
+        """同时录屏 / 独立录屏共用的暂停状态：计时冻结、按钮同步。"""
+        on = bool(on)
+        if not ((getattr(self, "engine", None) and self.engine.running)
+                or (getattr(self, "rec_lib", None) and self.rec_lib.running)):
+            return
+        if bool(getattr(self, "_session_paused", False)) == on:
+            return
+        self._session_paused = on
+        if self.engine.running:
+            self.engine.set_manual_pause(on)
+            self.overlay.set_manual_paused(on)
+        rec = (self.rec_lib if self.rec_lib.running
+               else (self.engine.clip if self.engine.clip.running else None))
+        if rec is not None:
+            if on:
+                rec.pause()
+            else:
+                rec.resume()
+        self.clip_bar.set_paused(on)
         self.statusBar().showMessage(
-            "录制已暂停（抓拍与录屏都停）" if on else "继续录制。", 5000)
+            "录制已暂停（抓拍与录屏都停，计时冻结），点「继续」接着录。"
+            if on else "继续录制（抓拍与录屏同步恢复）。", 5000)
+
+    def _on_clip_bar_new_project(self):
+        """录屏计时条「新开项目」：与教程悬浮条走同一个收尾接力流程。"""
+        if self.engine.clip.running:
+            self._capture_new_project()
 
     def _capture_new_project(self):
         """录制中「新开项目」：当前教程收尾落盘，立即新开一份接着录。"""
@@ -2799,24 +2835,45 @@ class MainWindow(QMainWindow):
                hk.get("start_stop", "F9").upper()))
         return True
 
+    def _reset_clip_bar(self):
+        """收尾后把录屏计时条复位（按钮显隐 / 暂停态 / 新开项目提示）。"""
+        if getattr(self, "_session_paused", False) and self.engine.running:
+            # 点了「结束」提前停录像，但教程还在录：别把截步骤一直留在暂停里
+            self._set_session_pause(False)
+        self.clip_bar.hide()
+        self.clip_bar.set_paused(False)
+        self.clip_bar.btn_snap.setVisible(False)
+        self.clip_bar.btn_pause.setVisible(False)
+        self.clip_bar.btn_new.setVisible(False)
+        self._session_paused = False
+
     def _on_clip_state(self, active):
         if active:
+            # 与原「录屏」功能同一条计时条：暂停/继续、抓拍、结束全都在
+            session = bool(getattr(self.engine, "_session_clip", False))
             self.clip_bar.btn_stop.setText("结束")
-            if getattr(self.engine, "_session_clip", False):
+            self.clip_bar.btn_pause.setVisible(True)
+            self.clip_bar.btn_new.setVisible(session)
+            self.clip_bar.btn_snap.setVisible(True)
+            self.clip_bar.btn_snap.setToolTip(
+                "抓拍一步 → 存入当前教程（快捷键 F10 / clip_snap）")
+            if session:
                 self.clip_bar.set_tip(
-                    "同时录屏中 · 随教程录制自动结束（点「结束」可提前停）")
+                    "同时录屏 · 暂停冻结计时 / 抓拍一步 / 结束即收尾")
             else:
-                self.clip_bar.set_tip("点「结束」或按录屏键停止（时长不限）")
+                self.clip_bar.set_tip(
+                    "点「暂停」冻结计时 · 点「结束」或按录屏键停止")
+            self.clip_bar.reset_pause()
             self.clip_bar.set_elapsed(0, self.engine.CLIP_SECONDS)
             self.clip_bar.show()
             self.clip_bar.raise_()
             self.clip_bar.place_top_center()
             self._mask_refresh_later(80)
         else:
-            self.clip_bar.hide()
+            self._reset_clip_bar()
 
     def _on_clip_saved(self, info):
-        self.clip_bar.hide()
+        self._reset_clip_bar()
         # 录完会立刻自动打开编辑器；录屏收尾（封装/合音轨）总慢半拍，
         # 这里把新插进来的录屏页刷出来并选中，不然用户以为没录上。
         guid = info.get("guid") or ""
@@ -2877,9 +2934,12 @@ class MainWindow(QMainWindow):
         except Exception:
             fps = 12
         self.clip_bar.btn_stop.setText("结束")
-        self.clip_bar.set_tip("独立录屏 · 点「结束」停止（时长不限）")
+        self.clip_bar.set_tip("独立录屏 · 点「暂停」冻结计时 · 点「结束」停止")
         self.clip_bar.set_elapsed(0, 0)
-        # 独立录屏也要有抓拍：抓出的图进抓拍库（不进任何教程）
+        # 独立录屏也有暂停/继续和抓拍：抓出的图进抓拍库（不进任何教程）
+        self.clip_bar.btn_pause.setVisible(True)
+        self.clip_bar.btn_new.setVisible(False)
+        self.clip_bar.reset_pause()
         self.clip_bar.btn_snap.setVisible(True)
         self.clip_bar.btn_snap.setToolTip(
             "抓拍当前画面 → 存入抓拍库（快捷键 %s）"
@@ -2900,9 +2960,16 @@ class MainWindow(QMainWindow):
             "录屏中…（片段会保存到素材库，随时点「结束」；「抓拍」存入抓拍库）")
 
     def _on_bar_snap(self):
-        """独立录屏计时条「抓拍」：弹主功能高级截图，成品进抓拍库。"""
-        if self.rec_lib.running:
+        """录屏计时条「抓拍」：同时录屏抓一步进教程；独立录屏进抓拍库。"""
+        if getattr(self, "engine", None) and self.engine.clip.running:
+            self._manual_shot()
+        elif self.rec_lib.running:
             self.start_recording_snap(self._on_snap_done, mask=self.bar_mask)
+
+    def _on_session_snap_ui(self):
+        """同时录屏时按 clip_snap 快捷键：同「抓拍」按钮，抓一步进教程。"""
+        if self.engine.clip.running:
+            self._manual_shot()
 
     def _on_lib_snap_ui(self):
         """独立录屏中按抓拍快捷键：同「抓拍」按钮，弹主功能高级截图。"""
@@ -2943,8 +3010,7 @@ class MainWindow(QMainWindow):
             "录屏抓拍：拖拽选框标注 → 保存（录屏不中断）。", 6000)
 
     def _on_lib_clip_done(self, info):
-        self.clip_bar.hide()
-        self.clip_bar.btn_snap.setVisible(False)
+        self._reset_clip_bar()
         self._lib_busy = False
         self.showNormal()
         self.activateWindow()
@@ -2987,8 +3053,7 @@ class MainWindow(QMainWindow):
                                          12000)
 
     def _on_lib_clip_failed(self, msg):
-        self.clip_bar.hide()
-        self.clip_bar.btn_snap.setVisible(False)
+        self._reset_clip_bar()
         self._lib_busy = False
         self.showNormal()
         self.activateWindow()
@@ -2997,7 +3062,7 @@ class MainWindow(QMainWindow):
 
     def _on_finished(self):
         self.overlay.hide()
-        self.clip_bar.hide()
+        self._reset_clip_bar()
         self.showNormal()
         self.activateWindow()
         self.refresh_library()

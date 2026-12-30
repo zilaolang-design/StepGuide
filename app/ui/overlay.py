@@ -296,13 +296,16 @@ class ClipBar(QWidget):
         if now - getattr(self, "_last_toggle", 0.0) < 0.3:
             return
         self._last_toggle = now
-        self._pause_on = not self._pause_on
-        self.btn_pause.setText("继续" if self._pause_on else "暂停")
-        if self._pause_on:
-            self.tip.setText("已暂停 · 计时冻结，点「继续」接着录")
-        else:
-            self.tip.setText(getattr(self, "_tip_text", "") or " ")
+        self.set_paused(not self._pause_on)
         self.pause_requested.emit(self._pause_on)
+
+    def set_paused(self, on: bool):
+        """外部（如教程悬浮条的暂停键）同步暂停态，不重复发 pause_requested。"""
+        on = bool(on)
+        self._pause_on = on
+        self.btn_pause.setText("继续" if on else "暂停")
+        self.tip.setText("已暂停 · 计时冻结，点「继续」接着录"
+                         if on else (getattr(self, "_tip_text", "") or " "))
 
     def reset_pause(self):
         """新一场录制开始前把暂停状态复位。"""

@@ -989,6 +989,9 @@ class ClipRecorder(QObject):
                         continue
                     if pause_since is not None:
                         started += time.time() - pause_since
+                        # 暂停时长同样从「步骤 ↔ 录像时间」的基准里扣掉，
+                        # 否则暂停后截的步骤会对不上录像里的真实时刻。
+                        self.started_at = started
                         pause_since = None
                     elapsed = time.time() - started
                     if limit and elapsed >= limit:

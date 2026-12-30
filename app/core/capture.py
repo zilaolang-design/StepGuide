@@ -576,12 +576,16 @@ class CaptureEngine(QObject):
         self._session_clip = True
         self._clip_t0 = time.time()
         try:
-            # 全程录像不限时长、不按体积分段（停在教程结束）；默认只录画面，
+            # 全程录像不限时长、不按体积分段（停在教程结束）；其余选项
+            # （光标/键帽/音效/增强/录哪块屏）与原录屏完全一致。默认只录画面，
             # 讲解交给「同时录音」，不重复抢麦克风（clip_audio 勾了才带声音）。
             self.clip.start(self._guide, None, fps, "mp4", mask=self.mask,
                             audio=bool(cfg.get("clip_audio", False)),
                             cursor=bool(cfg.get("clip_cursor", True)),
-                            seg_mb=0)
+                            seg_mb=0,
+                            monitor=int(cfg.get("clip_monitor", 0) or 0),
+                            snap_key=str((cfg.get("hotkeys") or {}).get(
+                                "clip_snap") or ""))
         except Exception as exc:
             print("[clip] 同时录屏启动失败:", exc)
             self._session_clip = False
