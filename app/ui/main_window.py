@@ -488,6 +488,12 @@ class MainWindow(QMainWindow):
         self.chk_voice_home.stateChanged.connect(self._on_voice_toggle)
         cl.addWidget(self.chk_voice_home)
 
+        self.chk_clip_home = QCheckBox(
+            "同时录屏 —— 截步骤的同时把操作全程录成视频，每页自动对应到录像时间点")
+        self.chk_clip_home.setChecked(bool(self.cfg.get("record_clip", False)))
+        self.chk_clip_home.stateChanged.connect(self._on_record_clip_toggle)
+        cl.addWidget(self.chk_clip_home)
+
         hk = self.cfg.get("hotkeys", {})
         self.lbl_hk_hint = QLabel(
             "录制中：%s 抓拍一步 · %s 录屏（再按停止）· %s 结束并生成教程"
@@ -2305,6 +2311,16 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "下载失败", "%s\n\n可稍后重试；中文模型也可以手动放到 %s"
                             % (msg, speech.model_dir()))
 
+    def _on_record_clip_toggle(self, *_a):
+        """首页「同时录屏」开关：记住选择，下次新建教程沿用（默认关）。"""
+        box = getattr(self, "chk_clip_home", None)
+        val = bool(box is not None and box.isChecked())
+        self.cfg["record_clip"] = val
+        self._save_cfg()
+        self.statusBar().showMessage(
+            "同时录屏已开启：开始录制后会从第一秒录到结束，收进素材库并对齐到每一页。"
+            if val else "同时录屏已关闭：只截步骤。", 8000)
+
     def _on_voice_toggle(self, *_a):
         # 首页与设置页各有一个开关，谁被点就以谁的状态为准，再同步另一个
         src = self.sender()
@@ -2400,12 +2416,17 @@ class MainWindow(QMainWindow):
             name=name, category=self.cb_cat.currentText().strip() or "默认分类")
         guide.save()
         mode = AUTO if self.rb_auto.isChecked() else SEMI
+        with_clip = bool(self.chk_clip_home.isChecked())
         self.switch_page(0)
         self.showMinimized()
-        QTimer.singleShot(900, lambda: self._really_start(guide, mode))
+        QTimer.singleShot(
+            900, lambda: self._really_start(guide, mode, with_clip))
 
-    def _really_start(self, guide, mode):
+    def _really_start(self, guide, mode, record_clip=False):
         self.engine.start(guide, mode)
+        if record_clip:
+            # 同时录屏：紧跟截图引擎一起开录，第一屏画面起就在录像里
+            self.engine.start_session_clip()
         self.overlay.set_count(0)
         self.overlay.set_manual_paused(False)
         self.overlay.show()
@@ -2414,11 +2435,12 @@ class MainWindow(QMainWindow):
         self._mask_refresh_later(60)
         hk = self.cfg.get("hotkeys", {})
         self.statusBar().showMessage(
-            "录制中：%s（%s）· %s 结束 · %s 抓拍 · %s 录屏"
+            "录制中：%s（%s）· %s 结束 · %s 抓拍 · %s 录屏%s"
             % (guide.name, "全自动" if mode == AUTO else "半自动",
                hk.get("start_stop", "F9").upper(),
                hk.get("capture", "F10").upper(),
-               hk.get("clip", "F8").upper()))
+               hk.get("clip", "F8").upper(),
+               " · 同时录屏中" if record_clip else ""))
 
     def _manual_shot(self):
         if self.engine.running:
@@ -2452,7 +2474,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "已取消新开，继续录制「%s」。" % base, 5000)
             return
-        self._pending_new_project = (name.strip(), cat, mode)
+        self._pending_new_project = (name.strip(), cat, mode,
+                                     bool(self.engine._session_clip))
         self.engine.stop()      # 收尾后 _on_finished 里自动接力开新教程
 
     # ================= 高级截图（PixPin 式）/ 托盘 =================
@@ -2779,7 +2802,11 @@ class MainWindow(QMainWindow):
     def _on_clip_state(self, active):
         if active:
             self.clip_bar.btn_stop.setText("结束")
-            self.clip_bar.set_tip("点「结束」或按录屏键停止（时长不限）")
+            if getattr(self.engine, "_session_clip", False):
+                self.clip_bar.set_tip(
+                    "同时录屏中 · 随教程录制自动结束（点「结束」可提前停）")
+            else:
+                self.clip_bar.set_tip("点「结束」或按录屏键停止（时长不限）")
             self.clip_bar.set_elapsed(0, self.engine.CLIP_SECONDS)
             self.clip_bar.show()
             self.clip_bar.raise_()
@@ -2790,10 +2817,26 @@ class MainWindow(QMainWindow):
 
     def _on_clip_saved(self, info):
         self.clip_bar.hide()
+        # 录完会立刻自动打开编辑器；录屏收尾（封装/合音轨）总慢半拍，
+        # 这里把新插进来的录屏页刷出来并选中，不然用户以为没录上。
+        guid = info.get("guid") or ""
+        ed = self.editors.get(guid) if guid else None
+        if ed is not None:
+            try:
+                n = len(ed.guide.steps) if ed.guide else 0
+                row = max(0, int(info.get("idx") or 1) - 1)
+                ed.reload(min(row, max(0, n - 1)))
+            except Exception as exc:
+                print("[clip] 编辑器刷新失败:", exc)
         if info.get("new_page"):
-            self.statusBar().showMessage(
-                "录屏片段 %.1fs 已单独成页（步骤 %d）。"
-                % (info.get("duration", 0), info.get("idx", 0)))
+            if info.get("session"):
+                self.statusBar().showMessage(
+                    "全程录屏 %.1fs 已保存并对应到每一步（录屏页在步骤 %d）。"
+                    % (info.get("duration", 0), info.get("idx", 0)))
+            else:
+                self.statusBar().showMessage(
+                    "录屏片段 %.1fs 已单独成页（步骤 %d）。"
+                    % (info.get("duration", 0), info.get("idx", 0)))
         else:
             self.statusBar().showMessage(
                 "录屏片段 %.1fs 已叠加到步骤 %d。"
@@ -2984,11 +3027,12 @@ class MainWindow(QMainWindow):
         pend = self._pending_new_project
         self._pending_new_project = None
         if pend:
-            name, cat, mode = pend
+            name, cat, mode = pend[0], pend[1], pend[2]
+            with_clip = bool(pend[3]) if len(pend) > 3 else False
             guide = storage.Guide(name=name, category=cat)
             guide.save()
             self.refresh_library()
-            self._really_start(guide, mode)
+            self._really_start(guide, mode, with_clip)
             self.statusBar().showMessage(
                 "已新开教程「%s」，继续录制中。" % name, 8000)
 

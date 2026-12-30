@@ -133,7 +133,8 @@ class Step:
                  keys="", window="", kind="click", annotations=None,
                  video="", gif="", poster="", duration=0.0,
                  raw="", clicks=None, canvas=None, shot_box=None,
-                 clip_box=None, voice="", voice_dur=0.0, crop=None):
+                 clip_box=None, voice="", voice_dur=0.0, crop=None,
+                 clip_at=-1.0):
         self.idx = idx            # 步骤序号（1 起）
         self.image = image        # 截图文件名（位于 steps/ 下，已烘焙鼠标标识）
         self.title = title
@@ -158,6 +159,10 @@ class Step:
         self.voice_dur = voice_dur      # 该段录音时长（秒）
         # ---- 截图裁切：[x, y, w, h]，原始图像素坐标；空 = 不裁 ----
         self.crop = crop or []
+        # ---- 同时录屏（全程录像）对应关系 ----
+        # 本页在「全程录屏」里的起始秒（-1 = 没关联）；本页片段到下一页的
+        # clip_at（或录像结尾）为止。老教程没有这个字段，读进来是 -1。
+        self.clip_at = float(clip_at) if clip_at is not None else -1.0
 
     def to_dict(self):
         return {
@@ -170,7 +175,7 @@ class Step:
             "canvas": self.canvas, "shot_box": self.shot_box,
             "clip_box": self.clip_box,
             "voice": self.voice, "voice_dur": self.voice_dur,
-            "crop": self.crop,
+            "crop": self.crop, "clip_at": self.clip_at,
         }
 
     @staticmethod
@@ -187,7 +192,7 @@ class Step:
             canvas=d.get("canvas") or {}, shot_box=d.get("shot_box") or [],
             clip_box=d.get("clip_box") or [],
             voice=d.get("voice", ""), voice_dur=d.get("voice_dur", 0.0),
-            crop=d.get("crop") or [],
+            crop=d.get("crop") or [], clip_at=d.get("clip_at", -1.0),
         )
 
 
@@ -223,6 +228,10 @@ class Guide:
         self.chapters = []
         # AI 培训考题：[{q, options[], answer, explain, step}]
         self.quiz = []
+        # 新建教程「同时录屏」的全程录像：
+        #   {clip_id, file, gif, poster, seconds, created}；没录 = {}
+        # 每页在录像里的起始秒记在 Step.clip_at 上。
+        self.session_rec = {}
 
     # ---------- 路径 ----------
     @property
@@ -275,6 +284,12 @@ class Guide:
             pass
         return p
 
+    def session_video_path(self) -> str:
+        """「同时录屏」全程录像的绝对路径（没有录/文件丢了返回空串）。"""
+        rec = getattr(self, "session_rec", None) or {}
+        p = self.clip_path(rec.get("file") or "")
+        return p if p and os.path.isfile(p) else ""
+
     @property
     def voice_dir(self) -> str:
         """讲解录音（wav）存放目录。"""
@@ -297,6 +312,7 @@ class Guide:
                 "ai_summary": getattr(self, "ai_summary", "") or "",
                 "chapters": getattr(self, "chapters", None) or [],
                 "quiz": getattr(self, "quiz", None) or [],
+                "session_rec": getattr(self, "session_rec", None) or {},
                 "steps": [s.to_dict() for s in self.steps],
             }
             tmp = os.path.join(self.dir, "guide.json.tmp")
@@ -323,6 +339,7 @@ class Guide:
             g.ai_summary = d.get("ai_summary", "") or ""
             g.chapters = d.get("chapters") or []
             g.quiz = d.get("quiz") or []
+            g.session_rec = d.get("session_rec") or {}
             if g.layout_ver < Guide.LAYOUT_VER:
                 # 老教程的成品图是旧排版（编号会叠在一起）：标脏，
                 # 打开编辑器 / 导出前由 rebake_pending 统一补画，不阻塞列表

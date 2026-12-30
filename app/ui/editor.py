@@ -1061,6 +1061,10 @@ class StepEditor(QMainWindow):
         if st.clip_box and (st.video or st.gif):
             c = st.clip_box
             txt += "　录屏 %d×%d @(%d, %d)" % (c[2], c[3], c[0], c[1])
+        if not (st.video or st.gif):
+            at = float(getattr(st, "clip_at", -1.0))
+            if at >= 0:
+                txt += "　归属全程录屏 %d:%04.1f 起" % (int(at // 60), at % 60)
         self.lbl_layer.setText(txt)
 
     # ---- 截图裁切 ----
@@ -3402,6 +3406,17 @@ class StepEditor(QMainWindow):
         name = st.video or st.gif
         p = self.guide.clip_path(name)
         if not name or not os.path.isfile(p):
+            # 本页没有自己的片段：退回教程「同时录屏」的全程录像，
+            # 从本页对应的起始秒（Step.clip_at）接着播。
+            sp = self.guide.session_video_path()
+            at = float(getattr(st, "clip_at", -1.0))
+            if sp and at >= 0:
+                self._player_win = video_player.play_file(
+                    self, sp,
+                    "对应录屏 · 第 %d 步（从 %d:%04.1f 开始）"
+                    % (st.idx, int(at // 60), at % 60),
+                    start_ms=int(at * 1000))
+                return
             QMessageBox.information(self, "播放录屏", "这一步还没有录屏片段。")
             return
         # 软件内播放（v2.4）：原来交给系统播放器，会弹到最前面抢焦点，

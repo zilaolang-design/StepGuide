@@ -189,7 +189,11 @@ class CaptureEngine(QObject):
         self.clip = ClipRecorder(self)
         self.clip.tick.connect(self.clip_tick.emit)
         self.clip.finished.connect(self._on_clip_done)
-        self.clip.failed.connect(lambda msg: self.clip_state.emit(False))
+        self.clip.failed.connect(self._on_clip_failed)
+        # ---- 同时录屏（新建教程勾选「同时录屏」）----
+        self._session_clip = False   # 这次录屏是不是「同时录屏」（全程录像）
+        self._clip_t0 = 0.0          # 同时录屏开始的墙钟（录制器给不出时兜底）
+        self._clip_guide = None      # 这段录屏属于哪份教程（防「新开项目」串号）
         # ---- 讲解录音 ----
         self.voice = VoiceRecorder(self)
         self.voice.tick.connect(self.voice_tick.emit)
@@ -227,6 +231,9 @@ class CaptureEngine(QObject):
         self.mode = mode
         self.insert_index = insert_index
         self._last_row = None
+        self._session_clip = False
+        self._clip_t0 = 0.0
+        self._clip_guide = None
         self._pressed.clear()
         self._recent.clear()
         self._cancel_pending()
@@ -543,37 +550,107 @@ class CaptureEngine(QObject):
             self.clip.stop()
             return
         # 片段是给某一步用的短片：不按体积分段（超长录制用编辑器/独立录屏）
+        self._clip_guide = self._guide
         self.clip.start(self._guide, self.CLIP_SECONDS, 12, "mp4", mask=self.mask,
                         seg_mb=0)
         self.clip_state.emit(True)
 
-    def _on_clip_done(self, info):
-        g = self._guide
+    def start_session_clip(self):
+        """「同时录屏」（新建教程勾选）：从开始录制一直录到教程结束。
+
+        与 F8 片段录屏的区别：不挂到某一步，而是整段对应整份教程——
+        录完收进素材库、单独成「全程录屏」页，每个步骤还记下自己在录像里的
+        起始秒（Step.clip_at），编辑器里点「播放」就能从对应时刻看起。
+        启动失败（缺 ffmpeg 等）只影响录屏，不影响截步骤。
+        """
+        if not self.running or self._guide is None or self.clip.running:
+            return False
+        if self.clip._thread is not None and self.clip._thread.is_alive():
+            return False             # 上一段还在收尾（封装/合音轨），别抢文件
+        try:
+            cfg = storage.load_config()
+            fps = max(1, min(60, int(cfg.get("clip_fps", 12) or 12)))
+        except Exception:
+            cfg, fps = {}, 12
+        self._clip_guide = self._guide
+        self._session_clip = True
+        self._clip_t0 = time.time()
+        try:
+            # 全程录像不限时长、不按体积分段（停在教程结束）；默认只录画面，
+            # 讲解交给「同时录音」，不重复抢麦克风（clip_audio 勾了才带声音）。
+            self.clip.start(self._guide, None, fps, "mp4", mask=self.mask,
+                            audio=bool(cfg.get("clip_audio", False)),
+                            cursor=bool(cfg.get("clip_cursor", True)),
+                            seg_mb=0)
+        except Exception as exc:
+            print("[clip] 同时录屏启动失败:", exc)
+            self._session_clip = False
+            self._clip_guide = None
+            return False
+        self.clip_state.emit(True)
+        return True
+
+    def _clip_offset(self) -> float:
+        """当前时刻在这段录屏里的秒数（没在录返回 -1）。"""
+        if not self.clip.running:
+            return -1.0
+        t0 = float(getattr(self.clip, "started_at", 0.0) or 0.0) or self._clip_t0
+        if t0 <= 0:
+            return -1.0
+        return max(0.0, round(time.time() - t0, 3))
+
+    def _on_clip_failed(self, msg):
+        self._session_clip = False
+        self._clip_guide = None
         self.clip_state.emit(False)
-        if g is None or not g.steps:
+
+    def _on_clip_done(self, info):
+        g = self._clip_guide or self._guide
+        session = bool(self._session_clip)
+        self._session_clip = False
+        self._clip_guide = None
+        self.clip_state.emit(False)
+        if g is None:
             return
+        if not g.steps and not session:
+            return                      # F8 片段：一页都没有就没处挂
         # 片段统一收编进录屏素材库（失败就留在教程目录里，功能不受影响）
         try:
             from . import cliplib
-            info = cliplib.adopt_info(g, info)
+            title = ("%s · 全程录屏" % g.name) if session else ""
+            info = cliplib.adopt_info(g, info, title=title)
         except Exception as exc:
             print("[clip] 入库失败:", exc)
+        if session:
+            # 整段录像挂在教程上：编辑器/导出据此知道「这份教程的全程录屏是哪条」
+            g.session_rec = {
+                "clip_id": info.get("clip_id") or "",
+                "file": info.get("video") or "",
+                "gif": info.get("gif") or "",
+                "poster": info.get("poster") or "",
+                "seconds": float(info.get("duration") or 0.0),
+                "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
         row = self._last_row
         if row is None or not (0 <= row < len(g.steps)):
             row = len(g.steps) - 1
-        # 录屏默认单独占一页（视频铺满画布）；关掉这个开关就退回「叠在最近一页」
+        # 录屏默认单独占一页（视频铺满画布）；关掉这个开关就退回「叠在最近一页」。
+        # 同时录屏的全程录像一律单独成页：整份教程的录像叠到最后一页没有意义。
         try:
-            new_page = bool(storage.load_config().get("clip_new_page", True))
+            new_page = session or bool(
+                storage.load_config().get("clip_new_page", True))
         except Exception:
             new_page = True
         if new_page:
-            st = render.clip_page_step(g, info, idx=row + 2)
+            title = (("全程录屏 %.1f 秒" % float(info.get("duration") or 0.0))
+                     if session else "")
+            st = render.clip_page_step(g, info, idx=row + 2, title=title)
             g.insert_step(row + 1, st)
             g.mark_badge_dirty(row + 1)
             g.save()
             self.clip_saved.emit({
                 "idx": st.idx, "duration": st.duration, "video": st.video,
-                "new_page": True,
+                "new_page": True, "guid": g.guid, "session": session,
             })
             return
         step = g.steps[row]
@@ -584,7 +661,7 @@ class CaptureEngine(QObject):
         g.save()
         self.clip_saved.emit({
             "idx": step.idx, "duration": step.duration, "video": step.video,
-            "new_page": False,
+            "new_page": False, "guid": g.guid, "session": False,
         })
 
     # ---------------- 讲解录音 ----------------
@@ -871,6 +948,9 @@ class CaptureEngine(QObject):
                 canvas={"w": cw, "h": ch, "bg": "#ffffff"},
                 shot_box=render.fit_box(cw, ch, img.width, img.height),
             )
+            if self._session_clip and self.clip.running:
+                # 同时录屏在跑：记下这一页在录像里的起始秒（对应关系）
+                step.clip_at = self._clip_offset()
             if self.insert_index is None:
                 g.add_step(step)
                 row = len(g.steps) - 1

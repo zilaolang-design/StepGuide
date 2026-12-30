@@ -431,6 +431,9 @@ class ClipRecorder(QObject):
         self._last_sig = None
         self._cursor_on = True
         self._out_dir = ""
+        # 本次录制时间轴的零点（墙钟秒）：视频第 0 秒对应的「现在」。
+        # 主功能「同时录屏」靠它把每个步骤的时刻对齐到录像里的秒数。
+        self.started_at = 0.0
         # ---- 快捷键提示（录屏时把按下的组合键画进画面） ----
         self._keys = []             # [(时间戳, "Ctrl + Shift + S")]
         self._mods = set()          # 当前按住的修饰键
@@ -535,6 +538,7 @@ class ClipRecorder(QObject):
         self._out_dir = out_dir or ""
         self._clicks.clear()
         self._marks = []
+        self.started_at = 0.0
         self._events = []          # 现场步骤事件（抓拍/换页），收尾按它切讲解录音
         self._last_sig = None
         self._cursor_on = bool(cursor)
@@ -908,6 +912,7 @@ class ClipRecorder(QObject):
         poster = None
         i = 0
         started = time.time()
+        self.started_at = started
         audio_started = started
         # ---- 按体积分段状态：segs=[(文件名, 帧数, 该段开始的墙钟时间)] ----
         segs = []                 # 已完成的段（不含当前正在写的）
@@ -967,6 +972,7 @@ class ClipRecorder(QObject):
                 # 音频仍从 audio_started 起算（标定期间的声音照录，
                 # mux 按「段开始墙钟 - audio_started」延迟对齐，不受影响）。
                 started = time.time()
+                self.started_at = started     # 标定完成后才是真正的第 0 帧时刻
                 seg_t0 = started
                 want_cursor = bool(draw_cursor and cursor_mod.available())
                 if need_video:
