@@ -25,10 +25,13 @@ datas += collect_data_files("soundcard")
 
 hiddenimports = (
     collect_submodules("app")
+    + collect_submodules("dxcam")
     + [
         "pynput.keyboard._win32",
         "pynput.mouse._win32",
         "sounddevice",
+        "dxcam",
+        "comtypes",
         "imageio_ffmpeg",
         "vosk",
         "pptx",

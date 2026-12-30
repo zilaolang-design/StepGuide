@@ -1,25 +1,28 @@
 # -*- coding: utf-8 -*-
-"""Windows 抓屏补救：mss(BitBlt) 抓不到硬件加速 3D 视口时，用 PrintWindow 补回画面。
+"""Windows 抓屏补救：GPU / CAD 3D 视口空白时读取真实合成画面。
 
-根因（2026-12-30 用户反馈 CAST-Designer 截出的步骤图 3D 视口一片白）：
-mss 走 GDI BitBlt，对 OpenGL / DirectX flip-model 的 3D 视口会抓成纯白/纯黑，
-而工具栏、树面板等普通窗口内容照常。PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)
-让 DWM 重绘整个窗口，能拿到真实的 GPU 渲染内容（实测 CAST-Designer 的绿色/品红
-3D 铸件模型完整出现）。
+历史根因（2026-12-30）：
+  mss 走 GDI BitBlt，对 OpenGL / DirectX flip-model 的 3D 视口会抓成纯白/纯黑。
+  第一版用 PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2) 让 DWM 重绘整窗，
+  能拿到真实模型，但连续录屏时逐帧调用会让 CAST-Designer 界面闪屏。
 
-策略（普通场景零副作用、零额外开销）：
-  1. 照旧用 mss 抓整块屏；
-  2. 仅在 Windows 上按 Z 序找到覆盖本块屏的最上层「别的进程」可见窗口
-     （跳过 StepGuide 自己的悬浮条/遮罩层）；
-  3. 对该窗口与抓屏矩形的交集做低成本抽样，判断是否大片纯白/纯黑；
-  4. 只有确实存在大片空白时才调 PrintWindow 抓同一窗口，再比一次空白比例；
-     PrintWindow 明显更有内容才把它贴回，否则原样返回；
-  5. 任何异常都静默回退 mss，绝不把画面弄黑/弄崩。
-  6. 设置里 `gpu_capture_fix = False` 可直接关掉补救（默认开）。
+现行策略：
+  1. 照旧用 mss 抓屏，正常画面零额外开销；
+  2. 只在检出大片纯白/纯黑时，优先用 DXGI Desktop Duplication（dxcam）
+     读取 GPU 合成后的桌面像素。它不向目标窗口发重绘消息，因此不会闪屏；
+  3. dxcam 不可用/失败时才回退 PrintWindow，并做全局冷却，避免逐帧重绘；
+  4. 任何异常都静默回退 mss，绝不把画面弄黑/弄崩。
+
+设置 gpu_capture_fix：
+  auto    = 发现空白才读 GPU 画面（默认）
+  always  = 总是读 GPU 画面（auto 漏检时用；不再是强制 PrintWindow）
+  off     = 关闭补救，只用原 mss
 """
 import ctypes
 import ctypes.wintypes as wt
 import os
+import threading
+import time
 
 import mss
 from PIL import Image
@@ -27,9 +30,25 @@ from PIL import Image
 _MIN_W, _MIN_H = 240, 160
 _MIN_COVER = 0.25        # 窗口至少覆盖抓屏面积的 25% 才考虑
 _MIN_BLANK = 0.18        # mss 里至少 18% 纯白/纯黑才怀疑 GPU 视口空白
-_MIN_GAIN = 0.10         # PrintWindow 至少多出 10% 非空白才采用
+_MIN_GAIN = 0.10         # GPU 画面至少多出 10% 非空白才采用
 _BLANK_WHITE = 245
 _BLANK_BLACK = 10
+
+# PrintWindow 是“最后手段”：即使 dxcam 不可用，也绝不允许录制循环逐帧
+# 触发目标窗口重绘。两次调用至少间隔这么久（秒）。
+_PRINT_WINDOW_MIN_GAP = 2.0
+_PRINT_WINDOW_LOCK = threading.Lock()
+_PRINT_WINDOW_LAST = 0.0
+
+# dxcam 的 DXFactory / DXCamera 都不是线程安全的；录屏、截图、遮罩可能同时
+# 调用，统一加锁。状态惰性初始化，普通软件永远不 import dxcam。
+_DXGI_LOCK = threading.RLock()
+_DXGI_STATE = None
+_DXGI_DISABLED = False
+# DXGI 成功但与 mss 相同时，短暂记住该窗口：避免大面积白色 UI 每帧都读一次
+# DXGI。真出现 3D 白屏时 DXGI 会明显更有内容，不会进入这条跳过路径。
+_DXGI_NO_GAIN_UNTIL = {}
+_DXGI_NO_GAIN_GAP = 2.0
 
 if os.name == "nt":
     _user32 = ctypes.windll.user32
@@ -89,7 +108,7 @@ def grab_monitor(mon, sctx=None):
         real = True
     else:
         shot = sctx.grab(mon)
-        # 测试里会打桩 mss.mss 返回假上下文（假图像），只对真 mss 做 DWM 补救
+        # 测试里会打桩 mss.mss 返回假上下文（假图像），只对真 mss 做 GPU 补救
         real = isinstance(sctx, mss.MSS)
     img = Image.frombytes("RGB", shot.size, shot.rgb)
     if real and os.name == "nt" and img.width >= _MIN_W and img.height >= _MIN_H:
@@ -117,11 +136,7 @@ def _rect_of(hwnd):
 
 
 def _top_window_in(mon):
-    """按 Z 序找覆盖 mon 的最上层「非本进程」可见窗口。
-
-    EnumWindows 按 Z 序自顶向下枚举；跳过 StepGuide 自己的悬浮条/遮罩层
-    （它们本来就被 WDA 排除捕获），拿到真正被录进去的那个应用窗口。
-    """
+    """按 Z 序找覆盖 mon 的最上层「非本进程」可见窗口。"""
     ml = int(mon.get("left", 0))
     mt = int(mon.get("top", 0))
     mw = int(mon.get("width", 0))
@@ -147,7 +162,7 @@ def _top_window_in(mon):
         if w < _MIN_W or h < _MIN_H or w * h < area * _MIN_COVER:
             return True
         found.append((hwnd, r, (x0, y0, x1, y1)))
-        return False      # 第一个就是最上层，停
+        return False
 
     try:
         _user32.EnumWindows(cb, 0)
@@ -156,52 +171,8 @@ def _top_window_in(mon):
     return found[0] if found else None
 
 
-def _print_window(hwnd):
-    """PW_RENDERFULLCONTENT 抓整窗，返回 (left, top, PIL Image) 或 None。"""
-    r = _rect_of(hwnd)
-    if r is None:
-        return None
-    w, h = r[2] - r[0], r[3] - r[1]
-    if w < _MIN_W or h < _MIN_H or w > 12000 or h > 12000:
-        return None
-    hdc_screen = _user32.GetDC(0)
-    if not hdc_screen:
-        return None
-    hdc_mem = _gdi32.CreateCompatibleDC(hdc_screen)
-    hbm = _gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
-    old = _gdi32.SelectObject(hdc_mem, hbm)
-    try:
-        if not _user32.PrintWindow(hwnd, hdc_mem, 2):   # 2 = PW_RENDERFULLCONTENT
-            return None
-        bi = BITMAPINFO()
-        bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bi.bmiHeader.biWidth = w
-        bi.bmiHeader.biHeight = -h          # top-down DIB
-        bi.bmiHeader.biPlanes = 1
-        bi.bmiHeader.biBitCount = 32
-        bi.bmiHeader.biCompression = 0      # BI_RGB
-        buf = ctypes.create_string_buffer(w * h * 4)
-        if _gdi32.GetDIBits(hdc_mem, hbm, 0, h, buf,
-                            ctypes.byref(bi), 0) != h:
-            return None
-        # stride 必须为正 w*4：负 stride 会把画面水平镜像
-        img = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", w * 4, 1)
-        return r[0], r[1], img.copy()
-    except Exception:
-        return None
-    finally:
-        try:
-            if hdc_mem:
-                _gdi32.SelectObject(hdc_mem, old)
-                _gdi32.DeleteObject(hbm)
-                _gdi32.DeleteDC(hdc_mem)
-        except Exception:
-            pass
-        _user32.ReleaseDC(0, hdc_screen)
-
-
 def _target_window_in(mon):
-    """优先前台窗口；前台是 StepGuide 自己（悬浮条/遮罩）时退回 Z 序最上层外窗。"""
+    """优先前台窗口；前台是 StepGuide 自己时退回 Z 序最上层外窗。"""
     pid = os.getpid()
     try:
         fg = _user32.GetForegroundWindow()
@@ -224,8 +195,172 @@ def _target_window_in(mon):
     return _top_window_in(mon)
 
 
+# ---------------- DXGI Desktop Duplication（首选，不触发目标窗口重绘） ----------------
+
+def _dxgi_init():
+    """惰性枚举 DXGI 输出；失败一次后本次进程不再反复尝试。"""
+    global _DXGI_STATE, _DXGI_DISABLED
+    if _DXGI_DISABLED:
+        return None
+    with _DXGI_LOCK:
+        if _DXGI_STATE is not None:
+            return _DXGI_STATE
+        try:
+            import dxcam
+            factory = dxcam.DXFactory()
+            outputs = []
+            for didx, device_outputs in enumerate(factory.outputs):
+                for oidx, out in enumerate(device_outputs):
+                    try:
+                        out.update_desc()
+                        d = out.desc.DesktopCoordinates
+                        outputs.append({
+                            "device": didx, "output": oidx,
+                            "left": int(d.left), "top": int(d.top),
+                            "right": int(d.right), "bottom": int(d.bottom),
+                        })
+                    except Exception:
+                        continue
+            if not outputs:
+                raise RuntimeError("no DXGI outputs")
+            _DXGI_STATE = {"dxcam": dxcam, "outputs": outputs, "cams": {}}
+            return _DXGI_STATE
+        except Exception:
+            _DXGI_DISABLED = True
+            return None
+
+
+def _dxgi_camera(state, info, region):
+    """取/建某 DXGI 输出的相机；region 是相对该输出的 (l,t,r,b)。"""
+    key = (info["device"], info["output"])
+    cam = state["cams"].get(key)
+    try:
+        if cam is None or getattr(cam, "is_released", False):
+            cam = state["dxcam"].create(
+                device_idx=info["device"], output_idx=info["output"],
+                region=region, output_color="RGB", max_buffer_len=2,
+                processor_backend="numpy")
+            cam.start()
+            state["cams"][key] = cam
+        else:
+            if tuple(cam.region) != tuple(region):
+                cam.region = region
+            if not cam.is_capturing:
+                cam.start()
+        return cam
+    except Exception:
+        return None
+
+
+def _dxgi_grab_rect(rect):
+    """读取虚拟桌面矩形 (l,t,r,b) 的 GPU 合成画面；跨屏自动拼接。
+
+    返回 PIL RGB；dxcam 不可用、首帧未到、矩形未被输出完整覆盖时返回 None。
+    """
+    if os.name != "nt":
+        return None
+    x0, y0, x1, y1 = map(int, rect)
+    rw, rh = x1 - x0, y1 - y0
+    if rw < _MIN_W or rh < _MIN_H:
+        return None
+    with _DXGI_LOCK:
+        state = _dxgi_init()
+        if state is None:
+            return None
+        canvas = Image.new("RGB", (rw, rh), (0, 0, 0))
+        covered = 0
+        for info in state["outputs"]:
+            ix0, iy0 = max(x0, info["left"]), max(y0, info["top"])
+            ix1, iy1 = min(x1, info["right"]), min(y1, info["bottom"])
+            iw, ih = ix1 - ix0, iy1 - iy0
+            if iw <= 0 or ih <= 0:
+                continue
+            region = (ix0 - info["left"], iy0 - info["top"],
+                      ix1 - info["left"], iy1 - info["top"])
+            cam = _dxgi_camera(state, info, region)
+            if cam is None:
+                return None
+            frame = None
+            # 首帧最多等 60ms；连续录制时通常立刻就有最新帧。
+            for _ in range(3):
+                frame = cam.get_latest_frame()
+                if frame is not None:
+                    break
+                time.sleep(0.02)
+            if frame is None:
+                return None
+            try:
+                im = Image.fromarray(frame, "RGB")
+            except Exception:
+                return None
+            if im.width < iw or im.height < ih:
+                return None
+            if im.size != (iw, ih):
+                im = im.crop((0, 0, iw, ih))
+            canvas.paste(im, (ix0 - x0, iy0 - y0))
+            covered += iw * ih
+        if covered < rw * rh * 0.98:
+            return None
+        return canvas
+
+
+# ---------------- PrintWindow（仅回退，带全局冷却） ----------------
+
+def _print_window_allowed():
+    global _PRINT_WINDOW_LAST
+    now = time.monotonic()
+    with _PRINT_WINDOW_LOCK:
+        if now - _PRINT_WINDOW_LAST < _PRINT_WINDOW_MIN_GAP:
+            return False
+        _PRINT_WINDOW_LAST = now
+        return True
+
+
+def _print_window(hwnd):
+    """PW_RENDERFULLCONTENT 抓整窗，返回 (left, top, PIL Image) 或 None。"""
+    r = _rect_of(hwnd)
+    if r is None:
+        return None
+    w, h = r[2] - r[0], r[3] - r[1]
+    if w < _MIN_W or h < _MIN_H or w > 12000 or h > 12000:
+        return None
+    hdc_screen = _user32.GetDC(0)
+    if not hdc_screen:
+        return None
+    hdc_mem = _gdi32.CreateCompatibleDC(hdc_screen)
+    hbm = _gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
+    old = _gdi32.SelectObject(hdc_mem, hbm)
+    try:
+        if not _user32.PrintWindow(hwnd, hdc_mem, 2):
+            return None
+        bi = BITMAPINFO()
+        bi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bi.bmiHeader.biWidth = w
+        bi.bmiHeader.biHeight = -h
+        bi.bmiHeader.biPlanes = 1
+        bi.bmiHeader.biBitCount = 32
+        bi.bmiHeader.biCompression = 0
+        buf = ctypes.create_string_buffer(w * h * 4)
+        if _gdi32.GetDIBits(hdc_mem, hbm, 0, h, buf,
+                            ctypes.byref(bi), 0) != h:
+            return None
+        img = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", w * 4, 1)
+        return r[0], r[1], img.copy()
+    except Exception:
+        return None
+    finally:
+        try:
+            if hdc_mem:
+                _gdi32.SelectObject(hdc_mem, old)
+                _gdi32.DeleteObject(hbm)
+                _gdi32.DeleteDC(hdc_mem)
+        except Exception:
+            pass
+        _user32.ReleaseDC(0, hdc_screen)
+
+
 def _gpu_mode():
-    """设置：auto=发现空白才补救（默认）/ always=总是 DWM 重绘 / off=关闭。"""
+    """auto=发现空白才读 GPU 画面 / always=总是读 / off=关闭。"""
     try:
         from . import storage
         v = storage.load_config().get("gpu_capture_fix", "auto")
@@ -238,8 +373,18 @@ def _gpu_mode():
     return str(v or "auto")
 
 
+def _better_gpu_frame(blank_before, candidate):
+    """candidate 必须明显更有内容，且不能把正常画面换成废帧。"""
+    if candidate is None:
+        return False
+    blank_after = _blank_ratio(candidate)
+    if blank_after >= 0.95 and blank_before < 0.95:
+        return False
+    return blank_before - blank_after >= _MIN_GAIN or blank_after < 0.05
+
+
 def _patch_blank_gpu(img, mon):
-    """发现大片纯白/纯黑且 PrintWindow 明显更有内容时补回，否则原样返回。"""
+    """发现大片纯白/纯黑时优先 DXGI，失败才低频 PrintWindow。"""
     try:
         mode = _gpu_mode()
         if mode == "off":
@@ -254,20 +399,42 @@ def _patch_blank_gpu(img, mon):
         blank_mss = _blank_ratio(crop)
         if mode != "always" and blank_mss < _MIN_BLANK:
             return img
-        out = _print_window(hwnd)
-        if out is None:
-            return img
-        pl, pt, pimg = out
-        pw_crop = pimg.crop((x0 - pl, y0 - pt, x1 - pl, y1 - pt))
-        blank_pw = _blank_ratio(pw_crop)
-        if mode == "always":
-            # 强制模式也要挡住 PrintWindow 返回全黑/全白的废帧
-            if blank_pw >= 0.95 and blank_mss < 0.95:
+
+        candidate = None
+        dxgi_failed = False
+        skip_key = (hwnd, r)
+        # 首选 DXGI：读取 GPU 合成后的桌面，不向 CAST-Designer 发重绘消息。
+        if mode in ("auto", "always"):
+            if mode == "auto" and _DXGI_NO_GAIN_UNTIL.get(skip_key, 0.0) > time.monotonic():
                 return img
-        elif blank_mss - blank_pw < _MIN_GAIN:
+            candidate = _dxgi_grab_rect((x0, y0, x1, y1))
+            dxgi_failed = candidate is None
+
+        # 只有 DXGI 确实读取失败（None）才回退 PrintWindow。DXGI 成功但画面
+        # 与 mss 相同，说明本来就没抓白，绝不能因此再触发一次窗口重绘。
+        if dxgi_failed and _print_window_allowed():
+            out = _print_window(hwnd)
+            if out is not None:
+                pl, pt, pimg = out
+                pw_crop = pimg.crop((x0 - pl, y0 - pt, x1 - pl, y1 - pt))
+                if mode == "always" or _better_gpu_frame(blank_mss, pw_crop):
+                    candidate = pw_crop
+
+        if candidate is None:
             return img
-        patched = img.copy()      # 不就地改调用方持有的帧（录制器会留 last_frame）
-        patched.paste(pw_crop, (x0 - ml, y0 - mt))
+        if mode == "always":
+            # always 表示“总是采用 GPU 合成画面”，但仍要挡住全黑/全白废帧。
+            if _blank_ratio(candidate) >= 0.95 and blank_mss < 0.95:
+                return img
+        elif not _better_gpu_frame(blank_mss, candidate):
+            if len(_DXGI_NO_GAIN_UNTIL) > 64:
+                _DXGI_NO_GAIN_UNTIL.clear()
+            _DXGI_NO_GAIN_UNTIL[skip_key] = time.monotonic() + _DXGI_NO_GAIN_GAP
+            return img
+        else:
+            _DXGI_NO_GAIN_UNTIL.pop(skip_key, None)
+        patched = img.copy()
+        patched.paste(candidate, (x0 - ml, y0 - mt))
         return patched
     except Exception:
         return img

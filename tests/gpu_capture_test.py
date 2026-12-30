@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
 """GPU 3D 视口白屏补救的回归（CAST-Designer / OpenGL / DirectX 抓屏空白）。
 
-用户 2026-12-30 反馈：新建教程截步骤时，CAST-Designer 的 3D 视口一片白，
-只有工具栏/树面板和 1、2、3 点击标识。根因是 mss 走 GDI BitBlt，抓不到
-硬件加速的 3D 视口；PrintWindow(..., PW_RENDERFULLCONTENT=2) 能让 DWM
-重绘整窗并拿到真实模型（实测绿色/品红铸件模型完整出现）。
+用户 2026-12-30 反馈：新建教程截步骤时，CAST-Designer 的 3D 视口一片白。
+第一版用 PrintWindow 让 DWM 重绘整窗能拿到模型，但连续录屏时界面闪屏。
+现行实现优先用 DXGI Desktop Duplication 读取 GPU 合成画面，不触发目标窗口
+重绘；PrintWindow 只作带全局冷却的最后回退。
 
-这套测试钉住「只在确有空白且 PrintWindow 明显更有内容时才补画面」，
-以及 auto / always / off 三档设置，确保普通软件抓屏零副作用。
+这套测试钉住「DXGI 优先、普通画面零开销、回退低频、auto/always/off 三档」。
 """
 import os
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -21,6 +21,7 @@ os.environ["USERPROFILE"] = TMP
 os.environ["HOME"] = TMP
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -91,10 +92,15 @@ def test_patch(monkeypatch_mode="auto"):
     cfg["gpu_capture_fix"] = monkeypatch_mode
     storage.save_config(cfg)
     old_target, old_pw = sg._target_window_in, sg._print_window
+    old_dxgi = sg._dxgi_grab_rect
     calls = []
+    sg._PRINT_WINDOW_LAST = 0.0
+    sg._DXGI_NO_GAIN_UNTIL.clear()
 
     try:
         sg._target_window_in = lambda mon: HIT
+        # 本组专测 PrintWindow 回退；DXGI 优先与冷却另有专项测试。
+        sg._dxgi_grab_rect = lambda rect: None
         sg._print_window = lambda hwnd: (
             calls.append(hwnd) or (-8, -8, content((808, 608))))
 
@@ -109,6 +115,7 @@ def test_patch(monkeypatch_mode="auto"):
 
         # 正常画面：auto 不该去调 PrintWindow；always 仍会重绘
         calls.clear()
+        sg._PRINT_WINDOW_LAST = 0.0
         mss_ok = content((800, 600))
         out = sg._patch_blank_gpu(mss_ok, MON)
         if monkeypatch_mode == "auto":
@@ -133,12 +140,116 @@ def test_patch(monkeypatch_mode="auto"):
         check("PrintWindow 异常时静默回退 mss", sg._blank_ratio(out) > 0.9)
     finally:
         sg._target_window_in, sg._print_window = old_target, old_pw
+        sg._dxgi_grab_rect = old_dxgi
         cfg.pop("gpu_capture_fix", None)
         storage.save_config(cfg)
 
 
+def test_dxgi_priority():
+    print("== 4. DXGI 优先（不触发窗口重绘） ==")
+    cfg = storage.load_config()
+    cfg["gpu_capture_fix"] = "auto"
+    storage.save_config(cfg)
+    old_target = sg._target_window_in
+    old_dxgi = sg._dxgi_grab_rect
+    old_pw = sg._print_window
+    dxgi_calls, pw_calls = [], []
+    sg._DXGI_NO_GAIN_UNTIL.clear()
+    try:
+        sg._target_window_in = lambda mon: HIT
+        sg._dxgi_grab_rect = lambda rect: (
+            dxgi_calls.append(rect) or content((800, 600)))
+        sg._print_window = lambda hwnd: pw_calls.append(hwnd)
+
+        out = sg._patch_blank_gpu(solid((800, 600), (255, 255, 255)), MON)
+        check("空白画面优先走 DXGI", sg._blank_ratio(out) < 0.2
+              and dxgi_calls == [(0, 0, 800, 600)])
+        check("DXGI 成功时不调用 PrintWindow", not pw_calls)
+
+        # DXGI 成功但与 mss 相同（例如大面积白色 UI）：这不是失败，不能回退重绘。
+        pw_calls.clear()
+        sg._dxgi_grab_rect = lambda rect: solid((800, 600), (255, 255, 255))
+        out = sg._patch_blank_gpu(solid((800, 600), (255, 255, 255)), MON)
+        check("DXGI 画面与 mss 相同时不再回退 PrintWindow", not pw_calls
+              and sg._blank_ratio(out) > 0.9)
+
+        sg._dxgi_grab_rect = lambda rect: (
+            dxgi_calls.append(rect) or content((800, 600)))
+        dxgi_calls.clear()
+        out = sg._patch_blank_gpu(content((800, 600)), MON)
+        check("auto 正常画面不读 DXGI", not dxgi_calls
+              and sg._blank_ratio(out) < 0.1)
+
+        cfg["gpu_capture_fix"] = "always"
+        storage.save_config(cfg)
+        out = sg._patch_blank_gpu(content((800, 600)), MON)
+        check("always 正常画面也读 DXGI", dxgi_calls == [(0, 0, 800, 600)]
+              and sg._blank_ratio(out) < 0.1)
+        check("always 也不会调用 PrintWindow", not pw_calls)
+
+        cfg["gpu_capture_fix"] = "auto"
+        storage.save_config(cfg)
+        sg._PRINT_WINDOW_LAST = 0.0
+        sg._DXGI_NO_GAIN_UNTIL.clear()
+        sg._dxgi_grab_rect = lambda rect: None
+        sg._print_window = lambda hwnd: (
+            pw_calls.append(hwnd) or (-8, -8, content((808, 608))))
+        out = sg._patch_blank_gpu(solid((800, 600), (255, 255, 255)), MON)
+        check("DXGI 失败才回退 PrintWindow", pw_calls == [12345]
+              and sg._blank_ratio(out) < 0.2)
+    finally:
+        sg._target_window_in, sg._dxgi_grab_rect = old_target, old_dxgi
+        sg._print_window = old_pw
+        cfg.pop("gpu_capture_fix", None)
+        storage.save_config(cfg)
+
+
+def test_print_cooldown():
+    print("== 5. PrintWindow 回退全局冷却 ==")
+    old_last = sg._PRINT_WINDOW_LAST
+    try:
+        sg._PRINT_WINDOW_LAST = 0.0
+        check("首次回退允许调用", sg._print_window_allowed())
+        check("冷却期内禁止再次重绘", not sg._print_window_allowed())
+        sg._PRINT_WINDOW_LAST = time.monotonic() - sg._PRINT_WINDOW_MIN_GAP - 0.1
+        check("冷却结束后恢复允许", sg._print_window_allowed())
+    finally:
+        sg._PRINT_WINDOW_LAST = old_last
+
+
+def test_dxgi_stitch():
+    print("== 6. DXGI 跨屏拼接 ==")
+    old_init = sg._dxgi_init
+    old_cam = sg._dxgi_camera
+
+    class FakeCam:
+        def __init__(self, region, output_idx):
+            self.region = region
+            self.output_idx = output_idx
+            self.is_capturing = True
+        def get_latest_frame(self):
+            w, h = self.region[2] - self.region[0], self.region[3] - self.region[1]
+            color = (255, 0, 0) if self.output_idx == 0 else (0, 0, 255)
+            return np.full((h, w, 3), color, dtype=np.uint8)
+
+    state = {"outputs": [
+        {"device": 0, "output": 0, "left": 0, "top": 0, "right": 400, "bottom": 300},
+        {"device": 0, "output": 1, "left": 400, "top": 0, "right": 800, "bottom": 300},
+    ], "cams": {}}
+    try:
+        sg._dxgi_init = lambda: state
+        sg._dxgi_camera = lambda st, info, region: FakeCam(region, info["output"])
+        im = sg._dxgi_grab_rect((0, 0, 800, 300))
+        check("跨两块 DXGI 输出拼成完整矩形", im is not None and im.size == (800, 300))
+        if im is not None:
+            check("左屏像素来自第一块输出", im.getpixel((100, 100)) == (255, 0, 0))
+            check("右屏像素来自第二块输出", im.getpixel((600, 100)) == (0, 0, 255))
+    finally:
+        sg._dxgi_init, sg._dxgi_camera = old_init, old_cam
+
+
 def test_wiring():
-    print("== 4. 所有抓屏入口都走补救 ==")
+    print("== 7. 所有抓屏入口都走补救 ==")
     files = {
         "app/core/capture.py": 2,
         "app/core/recorder.py": 1,
@@ -153,7 +264,7 @@ def test_wiring():
 
 
 def test_settings_ui():
-    print("== 5. 设置页「3D / CAD 画面补救」==")
+    print("== 8. 设置页「3D / CAD 画面补救」==")
     from app.ui import main_window as mw
     win = mw.MainWindow()
     app.processEvents()
@@ -187,6 +298,9 @@ def main():
     test_patch("auto")
     test_patch("always")
     test_patch("off")
+    test_dxgi_priority()
+    test_print_cooldown()
+    test_dxgi_stitch()
     test_wiring()
     test_settings_ui()
     print()
