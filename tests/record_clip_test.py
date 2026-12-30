@@ -5,16 +5,14 @@
 同时截取步骤与对应录屏！"
 
 钉住的行为：
-  1. 数据模型：Step.clip_at（本页在全程录像里的起始秒）、Guide.session_rec
-     （全程录像引用）都能存盘/读回，老数据缺字段读成 -1 / {}。
-  2. 引擎：勾了「同时录屏」才在 engine.start 之后启动全程录像；不勾就完全
-     不启动（默认行为不变）；失败只影响录屏、状态复位不卡死。
-  3. 收尾：全程录像收进素材库、单独成「全程录屏」页、教程记下 session_rec，
-     原有步骤的 clip_at 原样保留；一页都没截到也能留下录屏页。
-  4. 兼容：F8 片段录屏照旧（没步骤丢弃、有步骤单独成页、不写 session_rec）。
-  5. 首页勾选项：默认关、写回配置、点「开始录制」时把状态传给 _really_start；
-     录屏收尾后已开着的编辑器会刷出录屏页并选中。
-  6. 编辑器「播放」：本页没自己的片段时回退到全程录像，从 clip_at 对应秒起播。
+  1. 旧数据模型仍兼容：Step.clip_at / Guide.session_rec 能存盘读回；旧全程录像
+     教程仍可在编辑器里回放对应时刻。
+  2. 旧引擎 API 保留：start_session_clip / F8 片段录屏行为不变，避免老教程/老调用坏。
+  3. 新建教程首页勾选「同时录屏」：不再启动 CaptureEngine + 全程录像，而是打开
+     编辑器并调用详细功能的「本步录屏」流程（单个 ClipRecorder、track_pages=True）。
+  4. 首页默认关、写回配置；勾选后 _start_recording / _really_start 正确接线。
+  5. 本步录屏默认选项：MP4、不限时长、跟随全局录屏设置、倒计时后开始。
+  6. 编辑器「播放」：本页没自己的片段时仍回退旧全程录像，从 clip_at 对应秒起播。
 """
 import os
 import subprocess
@@ -252,8 +250,8 @@ def test_main_window():
     try:
         check("首页有「同时录屏」勾选项", hasattr(win, "chk_clip_home"))
         txt = win.chk_clip_home.text() if hasattr(win, "chk_clip_home") else ""
-        check("文案说清楚是「同时录屏」并对应到时间点",
-              "同时录屏" in txt and "时间点" in txt, txt)
+        check("文案说明走详细功能的「本步录屏」稳定流程",
+              "同时录屏" in txt and "本步录屏" in txt and "稳定流程" in txt, txt)
         check("默认不勾（不改变默认行为）", win.chk_clip_home.isChecked() is False)
         check("和「同时录音」并排放在新建教程表单里",
               win.chk_clip_home.parent() is win.chk_voice_home.parent())
@@ -269,10 +267,11 @@ def test_main_window():
               win.cfg.get("record_clip") is False
               and storage.load_config().get("record_clip") is False)
 
-        # ---- _really_start 接线：用桩替换引擎，不真的开录 ----
+        # ---- _really_start 接线：勾选后只进编辑器本步录屏，不启动截图引擎 ----
         calls = []
         win.engine.start = lambda g, m=None, *a, **k: calls.append(("start", g.guid, m))
         win.engine.start_session_clip = lambda: calls.append(("clip",)) or True
+        win._start_editor_recording = lambda g: calls.append(("editor", g.guid)) or True
         win._mask_refresh_later = lambda *a, **k: None
         for m in ("show", "raise_", "place_bottom_right", "set_count",
                   "set_manual_paused"):
@@ -281,15 +280,44 @@ def test_main_window():
         g = storage.Guide(name="接线测试")
         g.save()
         win._really_start(g, mw.AUTO, True)
-        check("勾了：先启动截图引擎、紧接着启动同时录屏",
-              calls == [("start", g.guid, mw.AUTO), ("clip",)], str(calls))
+        check("勾了：只进入编辑器「本步录屏」",
+              calls == [("editor", g.guid)], str(calls))
         calls.clear()
         win._really_start(g, mw.AUTO)
-        check("没勾：只启动截图引擎（默认行为不变）",
+        check("没勾：仍只启动原截图引擎",
               [c[0] for c in calls] == ["start"], str(calls))
+
+        # ---- _start_editor_recording：实际给编辑器设置本步录屏默认选项 ----
+        class FakeRecEd(object):
+            def __init__(self):
+                self.flow = None
+            def _do_start_record(self):
+                pass
+            def _begin_flow(self, label, action):
+                self.flow = (label, action)
+            def close(self):
+                pass
+
+        fake = FakeRecEd()
+        win.editors[g.guid] = fake
+        win._open_editor = lambda guid: None
+        # 恢复真实 helper（上面为接线测试打过桩）
+        from app.ui.main_window import MainWindow as _MW
+        ok = _MW._start_editor_recording(win, g)
+        check("本步录屏启动成功", ok is True)
+        check("默认 MP4 / 不限时长 / 跟随全局录屏设置",
+              fake._clip_fmt == "mp4" and fake._clip_seconds is None
+              and fake._clip_monitor == int(win.cfg.get("clip_monitor", 0) or 0)
+              and fake._clip_audio == bool(win.cfg.get("clip_audio", False)))
+        check("新教程按独立录屏页收尾", fake._clip_new_step is True)
+        check("复用编辑器倒计时流程", fake.flow is not None
+              and fake.flow[0] == "准备本步录屏"
+              and fake.flow[1] == fake._do_start_record, str(fake.flow))
+        win.editors.pop(g.guid, None)
 
         # ---- 首页「开始录制」把勾选状态带下去 ----
         calls.clear()
+        win._start_editor_recording = lambda guide: calls.append(("editor", guide.guid)) or True
         win.chk_clip_home.setChecked(True)
         app.processEvents()
         win.ed_name.setText("同时录屏接线")
@@ -298,9 +326,8 @@ def test_main_window():
         while time.time() - t0 < 1.6 and not calls:
             app.processEvents()
             time.sleep(0.02)
-        check("点开始录制 → 900ms 后截图 + 同时录屏都起来",
-              "start" in [c[0] for c in calls] and ("clip",) in calls,
-              str(calls))
+        check("点开始录制 → 900ms 后进入本步录屏",
+              calls and calls[0][0] == "editor", str(calls))
         check("新教程已按名称落盘",
               any(x.name == "同时录屏接线" for x in storage.Guide.list_all()))
         win.chk_clip_home.setChecked(False)

@@ -494,7 +494,7 @@ class MainWindow(QMainWindow):
         cl.addWidget(self.chk_voice_home)
 
         self.chk_clip_home = QCheckBox(
-            "同时录屏 —— 截步骤的同时把操作全程录成视频，每页自动对应到录像时间点")
+            "同时录屏（本步录屏模式）—— 边录边自动截步骤，使用详细功能里的稳定流程")
         self.chk_clip_home.setChecked(bool(self.cfg.get("record_clip", False)))
         self.chk_clip_home.stateChanged.connect(self._on_record_clip_toggle)
         cl.addWidget(self.chk_clip_home)
@@ -2353,7 +2353,7 @@ class MainWindow(QMainWindow):
         self.cfg["record_clip"] = val
         self._save_cfg()
         self.statusBar().showMessage(
-            "同时录屏已开启：开始录制后会从第一秒录到结束，收进素材库并对齐到每一页。"
+            "同时录屏已开启：将进入详细功能中的「本步录屏」流程，边录边自动截步骤。"
             if val else "同时录屏已关闭：只截步骤。", 8000)
 
     def _on_voice_toggle(self, *_a):
@@ -2458,10 +2458,13 @@ class MainWindow(QMainWindow):
             900, lambda: self._really_start(guide, mode, with_clip))
 
     def _really_start(self, guide, mode, record_clip=False):
-        self.engine.start(guide, mode)
         if record_clip:
-            # 同时录屏：紧跟截图引擎一起开录，第一屏画面起就在录像里
-            self.engine.start_session_clip()
+            # 新建教程的「同时录屏」直接复用详细功能里验证顺畅的「本步录屏」：
+            # 只跑一个 ClipRecorder（track_pages=True），边录边检测换页并生成步骤，
+            # 不再并行启动 CaptureEngine + 全程录像，避免双抓屏/时间轴错位。
+            self._start_editor_recording(guide)
+            return
+        self.engine.start(guide, mode)
         self.overlay.set_count(0)
         self.overlay.set_manual_paused(False)
         self.overlay.show()
@@ -2476,6 +2479,28 @@ class MainWindow(QMainWindow):
                hk.get("capture", "F10").upper(),
                hk.get("clip", "F8").upper(),
                " · 同时录屏中" if record_clip else ""))
+
+    def _start_editor_recording(self, guide):
+        """新建教程勾选「同时录屏」时，直接进入详细功能的「本步录屏」流程。"""
+        self._open_editor(guide.guid)
+        ed = self.editors.get(guide.guid)
+        if ed is None:
+            QMessageBox.warning(self, "无法开始录屏", "教程编辑器没有打开，请重试。")
+            return False
+        cfg = storage.load_config()
+        # 与编辑器「本步录屏」默认选项一致：MP4、不限时长、跟随全局录屏设置。
+        ed._clip_fmt = "mp4"
+        ed._clip_seconds = None
+        ed._clip_audio = bool(cfg.get("clip_audio", False))
+        ed._clip_monitor = int(cfg.get("clip_monitor", 0) or 0)
+        ed._clip_region = None
+        ed._clip_region_clear = False
+        ed._clip_enhance = {}
+        ed._clip_new_step = True
+        ed._begin_flow("准备本步录屏", ed._do_start_record)
+        self.statusBar().showMessage(
+            "本步录屏模式：倒计时后开始，边录边自动截步骤；点「结束」生成片段。", 8000)
+        return True
 
     def _manual_shot(self):
         if self.engine.running:
