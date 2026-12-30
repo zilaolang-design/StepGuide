@@ -996,8 +996,8 @@ class ClipRecorder(QObject):
                     elapsed = time.time() - started
                     if limit and elapsed >= limit:
                         break
-                    shot = sctx.grab(mon)
-                    img = Image.frombytes("RGB", shot.size, shot.rgb)
+                    from . import screen_grab
+                    img = screen_grab.grab_monitor(mon, sctx=sctx)
                     # 浮动工具条：先用底片涂掉，再进编码（否则录进去一块黑条/工具条）
                     mk = None if region_mode else getattr(self, "_mask", None)
                     if mk is not None:

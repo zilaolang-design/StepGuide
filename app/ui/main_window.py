@@ -748,6 +748,31 @@ class MainWindow(QMainWindow):
         cap_mon_hint.setWordWrap(True)
         lay.addWidget(cap_mon_hint)
 
+        # ---- 硬件加速 3D 视口白屏补救 ----
+        r_gpu = QHBoxLayout()
+        r_gpu.addWidget(QLabel("3D / CAD 画面补救"))
+        r_gpu.addStretch(1)
+        self.cb_gpu_fix = QComboBox()
+        for val, label in (("auto", "自动（默认 · 发现白屏才重绘）"),
+                           ("always", "总是重绘前台窗口（顽固白屏时选）"),
+                           ("off", "关闭（只用原抓屏）")):
+            self.cb_gpu_fix.addItem(label, val)
+        cur = str(self.cfg.get("gpu_capture_fix", "auto"))
+        if cur not in ("auto", "always", "off"):
+            cur = "off" if cur.lower() == "false" else "auto"
+        self.cb_gpu_fix.setCurrentIndex(
+            max(0, self.cb_gpu_fix.findData(cur)))
+        self.cb_gpu_fix.currentIndexChanged.connect(self._on_gpu_fix_changed)
+        self.cb_gpu_fix.setMinimumWidth(280)
+        r_gpu.addWidget(self.cb_gpu_fix)
+        lay.addLayout(r_gpu)
+        gpu_hint = QLabel("有些 OpenGL / DirectX 的 3D 软件（如 CAST-Designer）"
+                          "用系统 BitBlt 抓屏会变成纯白；自动模式检测到白屏后会用 "
+                          "DWM 重绘补回真实画面，普通软件不受影响。")
+        gpu_hint.setObjectName("Hint")
+        gpu_hint.setWordWrap(True)
+        lay.addWidget(gpu_hint)
+
         # ---- 同页合并 ----
         self.chk_merge = QCheckBox("窗口内容没变化时，不新增页面——只把这次点击记到当前页面上")
         self.chk_merge.setChecked(bool(self.cfg.get("merge_same_page", True)))
@@ -1457,6 +1482,11 @@ class MainWindow(QMainWindow):
     def _on_clip_monitor_cfg(self, _index=None):
         self.cfg["clip_monitor"] = max(
             0, int(self.cb_clip_mon.currentData() or 0))
+        self._save_cfg()
+
+    def _on_gpu_fix_changed(self):
+        """3D 视口白屏补救：auto（默认）/ always（强制重绘）/ off。"""
+        self.cfg["gpu_capture_fix"] = self.cb_gpu_fix.currentData() or "auto"
         self._save_cfg()
 
     def _on_cap_monitor_cfg(self, _index=None):

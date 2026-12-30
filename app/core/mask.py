@@ -393,10 +393,10 @@ class BarMask:
     def _grab_frame(self, mon=None):
         import mss
         try:
+            from . import screen_grab
             with mss.mss() as s:
                 target = mon if mon else (self._mon or s.monitors[0])
-                shot = s.grab(target)
-            return Image.frombytes("RGB", shot.size, shot.rgb)
+                return screen_grab.grab_monitor(target, sctx=s)
         except Exception:
             return None
 

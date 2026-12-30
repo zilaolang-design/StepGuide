@@ -591,8 +591,8 @@ class SnapOverlay(QWidget):
                         print("[snap] grabber 抓帧失败，回落 mss:", exc)
                         img = None
                 if img is None:
-                    shot = sctx.grab(mon)
-                    img = Image.frombytes("RGB", shot.size, shot.rgb)
+                    from ..core import screen_grab
+                    img = screen_grab.grab_monitor(mon, sctx=sctx)
                 self._img = img
                 self._mon = dict(mon)
         except Exception:

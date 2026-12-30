@@ -93,12 +93,12 @@ def grab_fullscreen(max_width=None, monitor=None):
     """
     import mss
     from PIL import Image
+    from . import screen_grab
     if monitor is None:
         monitor = _configured_monitor()
     with mss.mss() as sctx:
         mon = recorder._pick_monitor(sctx.monitors, monitor)
-        shot = sctx.grab(mon)
-        img = Image.frombytes("RGB", shot.size, shot.rgb)
+        img = screen_grab.grab_monitor(mon, sctx=sctx)
     if max_width and img.width > max_width:
         img = img.resize((max_width, int(img.height * max_width / img.width)),
                          Image.LANCZOS)
@@ -849,11 +849,11 @@ class CaptureEngine(QObject):
             sound.click()
         try:
             self.refresh_settings()
+            from . import screen_grab
             with mss.mss() as sctx:
                 # 多屏 / 投屏：只截配置选中的那一块（cap_monitor，-1 跟随录屏）
                 mon = recorder._pick_monitor(sctx.monitors, _configured_monitor())
-                shot = sctx.grab(mon)
-                img = Image.frombytes("RGB", shot.size, shot.rgb)
+                img = screen_grab.grab_monitor(mon, sctx=sctx)
             # 先把浮动工具条擦掉，再做画面指纹：否则工具条上的计时/计数
             # 每秒都在变，会被当成"换页"，一秒钟截出一堆重复页面。
             # 帧是"这块屏的本地像素"，mask 的标定也在同一空间里量，直接 apply；
