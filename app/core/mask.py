@@ -75,6 +75,7 @@ class BarMask:
         self.seam_fails = 0              # 连续接缝失败次数（超过阈值请求重标定）
         self.stale = False               # 底片过时了（接缝对不上）→ 交给 UI 层重标定
         self.calibrated = False
+        self._seam_detail = (0, 0, [])   # (通过边数, 非空边数, 各边均值差)
 
     # ---------------- 绑定 ----------------
     def bind(self, *wins):
@@ -497,7 +498,14 @@ class BarMask:
         return img
 
     def _seam_ok(self, img) -> bool:
-        """接缝校验：patch 里工具条**以外**的那圈，和当前帧同位置是否还一致。"""
+        """接缝校验：patch 里工具条**以外**的那圈，和当前帧同位置是否还一致。
+
+        v2.14 修复：以前只要任意一条边对得上就放行，顶部居中的计时条
+        有三条边可校验，旧底片（例如标定时背后的桌面/便签窗口）偶尔
+        只有一条边颜色相近就会被整块贴回来，形成截图里的“草地横带”。
+        现在要求绝大多数非空接缝都一致：3 条边最多错 1 条，1~2 条边
+        必须全部一致；任何一条明显不符都宁可露出工具条，也不贴旧底片。
+        """
         try:
             x0, y0, x1, y1 = self._box
             dx, dy, dw, dh = self._inner
@@ -508,20 +516,24 @@ class BarMask:
                 (0, dy, dx, dy + dh),                            # 左
                 (dx + dw, dy, crop.width, dy + dh),              # 右
             ]
-            hit = 0
+            diffs = []
             for r in rings:
                 if r[2] - r[0] < 1 or r[3] - r[1] < 1:
                     continue
                 a = crop.crop(r)
                 b = self._patch.crop(r)
                 st = ImageStat.Stat(ImageChops.difference(a, b))
-                mean = sum(st.mean) / max(1, len(st.mean))
-                if mean <= _SEAM_TOL:
-                    hit += 1
-            # 至少一条接缝对得上 → 认为是同一画面（工具条通常贴着屏幕边缘，
-            # 某一边可能正好没有桌面内容）
-            return hit >= 1
+                diffs.append(sum(st.mean) / max(1, len(st.mean)))
+            total = len(diffs)
+            good = sum(1 for d in diffs if d <= _SEAM_TOL)
+            self._seam_detail = (good, total, diffs)
+            if total == 0:
+                return False
+            if total <= 2:
+                return good == total
+            return good >= total - 1
         except Exception:
+            self._seam_detail = (0, 0, [])
             return False
 
     def apply_clean(self, img, fallback_grab=None):
@@ -569,6 +581,7 @@ class BarMask:
         self._box = None
         self._inner = None
         self.seam_fails = 0
+        self._seam_detail = (0, 0, [])
 
     # ---------------- 内部 ----------------
     @staticmethod
@@ -586,6 +599,7 @@ class BarMask:
             "box": self._box,
             "inner": self._inner,
             "seam_fails": self.seam_fails,
+            "seam": self._seam_detail,
             "error": self.last_error,
         }
 

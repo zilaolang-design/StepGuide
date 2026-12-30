@@ -221,6 +221,12 @@ python -m venv .venv
    留成一块黑、甚至整个漏出来。录制开始时先把悬浮条**藏起来抓一张"底片"**（它盖住的
    那块桌面），之后每一帧——截图和录屏都是——都把那块区域用底片盖回去。
    悬浮条挪位置或文字变宽后，会自动重抓一次底片。
+   **v2.14 接缝校验收紧**：底片不是随便贴的——先比底片里"工具条以外的那圈"
+   和当前帧同位置是否还一致。以前只要任意一条边对得上就贴，顶部居中的计时条
+   有三条边可校验，旧底片（标定时背后的桌面）偶尔只有一条边颜色相近就会被整块
+   贴回，形成"草地/便签横带"。现在要求**绝大多数非空接缝都一致**（3 条边最多
+   错 1 条，1~2 条边必须全对，0 条可校验边直接拒绝）；对不上就宁可这帧露出
+   工具条，并在连续几帧失败后（约 0.2~0.4 秒、3 秒限频）立刻重新标定底片。
 
 设置 → 截图 → 「截图 / 录屏时把浮动工具条从画面里抹掉」可以关掉这层兜底。
 遮盖只发生在**抓帧之后**，你看屏幕时悬浮条一直都在，不影响操作。
@@ -1354,7 +1360,8 @@ python-pptx（PPT 导出，影片 + 音频对象）· reportlab（PDF 导出）�
 .venv\Scripts\python tests\player_test.py        :: 软件内播放器：时间格式、全屏/ Esc / F11、空格暂停、GIF 走 QMovie、编辑器播放不跳第三方、录屏库全屏从当前位置起播
 .venv\Scripts\python tests\snap_test.py          :: 录屏抓拍（按钮+信号+落步骤）、关教程编辑器主窗口仍在
 .venv\Scripts\python tests\seg_test.py           :: 录屏暂停计时冻结、按体积分段 _pNN 排序、编辑器多段落页、录屏新开项目、无时长上限
-.venv\Scripts\python tests\mask_snap_test.py     :: 遮罩标定/贴片/接缝校验/帧尺寸防线/grab_clean/兜底 diff（38 项，离屏可跑）
+.venv\Scripts\python tests\mask_snap_test.py     :: 遮罩标定/贴片/接缝校验/帧尺寸防线/grab_clean/兜底 diff（40 项，离屏可跑）
+.venv\Scripts\python tests\mask_seam_test.py     :: 遮罩接缝一致性：3 条边仅 1 条匹配拒绝贴旧底片（草地横带回归）、2 条边必须全对、total=0 拒绝、黑块例外、_seam_detail（离屏可跑）
 .venv\Scripts\python tests\annot_tab_test.py     :: 切「标注编辑」自动进绘制态、记住上次工具、录屏页不误进标注
 .venv\Scripts\python tests\monitor_test.py       :: 多屏/投屏：枚举、越界兜底、按选定屏录屏、抓拍直接抓该屏、负原点/混合 DPI 等比映射、快速降采样、截图选屏
 .venv\Scripts\python tests\snap_monitor_e2e.py   :: 真桌面抓拍对屏（v2.10 主功能链路）：录屏在屏 2 → 抓拍请求发出 → SnapOverlay(grabber=grab_clean) 冻结帧尺寸必须等于屏 2（不是合并屏），画面非纯色

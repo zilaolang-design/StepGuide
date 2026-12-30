@@ -1008,10 +1008,13 @@ class ClipRecorder(QObject):
                         # 自愈：没标定上 / 接缝连续对不上（桌面滚动了、条子挪了位置），
                         # 就重新标定一次。标定要隐藏窗口，很重，限频 3 秒一次，
                         # 而且要轮到主线程空闲时做（Qt 窗口操作不能跨线程）。
-                        if i % 12 == 0 and time.time() - heal_at > 3.0:
+                        # v2.14：接缝校验收紧后，桌面一变 apply 会拒绝贴旧底片
+                        # （这帧会露出工具条），所以这里也要更快重新标定：
+                        # 每 6 帧检查一次，连续 4 帧接缝失败（约 0.2~0.4 秒）就补抓。
+                        if i % 6 == 0 and time.time() - heal_at > 3.0:
                             try:
                                 bad = (not self._usable_mask(mk)) or \
-                                    int(getattr(mk, "seam_fails", 0)) > 4
+                                    int(getattr(mk, "seam_fails", 0)) > 3
                             except Exception:
                                 bad = False
                             if bad:
