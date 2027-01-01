@@ -142,6 +142,7 @@ class CaptureEngine(QObject):
     voice_text = Signal(int, str)  # (行号, 识别出的文字)
     voice_hint = Signal(str)       # 录音/识别的提示信息
     paused_changed = Signal(bool)  # True=鼠标停在浮动条上，录制暂停
+    capture_failed = Signal(str)   # 一步截图失败（抓屏或写盘），界面据此提示
     # 内部用：请主线程隐藏工具条抓一张干净屏（截屏线程不能碰 Qt 窗口）
     _clean_grab_req = Signal()
     _calib_req = Signal()
@@ -971,5 +972,9 @@ class CaptureEngine(QObject):
             self.step_captured.emit(step.to_dict())
         except Exception as exc:  # 不让异常打断监听线程
             print("[capture] 截图失败:", exc)
+            try:
+                self.capture_failed.emit(str(exc))
+            except Exception:
+                pass
         finally:
             self._busy = False

@@ -256,6 +256,7 @@ class MainWindow(QMainWindow):
             print("[library] 扫描失败:", exc)
 
         self.engine.step_captured.connect(self._on_step)
+        self.engine.capture_failed.connect(self._on_capture_failed)
         self.engine.finished.connect(self._on_finished)
         self.engine.clip_state.connect(self._on_clip_state)
         self.engine.clip_tick.connect(
@@ -515,6 +516,21 @@ class MainWindow(QMainWindow):
         self.btn_start.clicked.connect(self._start_recording)
         cl.addWidget(self.btn_start, 0, Qt.AlignHCenter)
 
+        self.btn_home_snap = QPushButton("截图并保存")
+        self.btn_home_snap.setMinimumHeight(36)
+        self.btn_home_snap.setCursor(Qt.PointingHandCursor)
+        self.btn_home_snap.setToolTip("打开截图：框选后可标注，并保存进抓拍库或另存为图片")
+        self.btn_home_snap.clicked.connect(
+            lambda: self._start_snap(str(self.cfg.get("snap_mode") or "rect"), "home"))
+        cl.addWidget(self.btn_home_snap, 0, Qt.AlignHCenter)
+        snap_key = str((self.cfg.get("hotkeys") or {}).get("snap", "f1") or "f1").upper()
+        self.lbl_snap_hint = QLabel(
+            "单独截图：点「截图并保存」，或按 %s。截图保存在「抓拍库」。" % snap_key)
+        self.lbl_snap_hint.setObjectName("Hint")
+        self.lbl_snap_hint.setWordWrap(True)
+        self.lbl_snap_hint.setAlignment(Qt.AlignCenter)
+        cl.addWidget(self.lbl_snap_hint)
+
         row = QHBoxLayout()
         row.addStretch(1)
         row.addWidget(card)
@@ -699,8 +715,45 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _c=False, k=key: self._change_hotkey(k))
             r.addWidget(b)
             lay.addLayout(r)
+        self.lbl_hk_conflict = QLabel("")
+        self.lbl_hk_conflict.setObjectName("Hint")
+        self.lbl_hk_conflict.setWordWrap(True)
+        lay.addWidget(self.lbl_hk_conflict)
+        self._refresh_hotkey_conflict()
         lay.addStretch(1)
         return w
+
+    def _hotkey_conflicts(self):
+        """返回互相占用同一个键的快捷键说明；没有冲突返回空串。"""
+        labels = {
+            "start_stop": "开始 / 结束录制",
+            "capture": "抓拍一步",
+            "clip": "录屏片段",
+            "clip_snap": "录屏中抓拍成新步骤",
+            "snap": "全局截图",
+        }
+        hk = self.cfg.get("hotkeys") or {}
+        groups = {}
+        for key, label in labels.items():
+            name = str(hk.get(key, "") or "").strip().lower()
+            if not name:
+                continue
+            groups.setdefault(name, []).append(label)
+        parts = []
+        for name, names in groups.items():
+            if len(names) > 1:
+                parts.append("%s 同时用于：%s" % (name.upper(), "、".join(names)))
+        if not parts:
+            return ""
+        return "快捷键冲突：" + "；".join(parts) + "。同一个键会触发多个动作，建议改成不同的键。"
+
+    def _refresh_hotkey_conflict(self):
+        lbl = getattr(self, "lbl_hk_conflict", None)
+        if lbl is None:
+            return
+        msg = self._hotkey_conflicts()
+        lbl.setText(msg)
+        lbl.setVisible(bool(msg))
 
     def _change_hotkey(self, key):
         dlg = HotkeyDialog(self)
@@ -717,6 +770,10 @@ class MainWindow(QMainWindow):
                                       hk.get("start_stop", "f9"))
                 if key == "snap":
                     self._start_snap_listener()   # 全局截图键立即换键
+                self._refresh_hotkey_conflict()
+                conflict = self._hotkey_conflicts()
+                if conflict:
+                    QMessageBox.warning(self, "快捷键冲突", conflict)
 
     def _set_capture(self):
         w = QWidget()
@@ -2856,6 +2913,14 @@ class MainWindow(QMainWindow):
             t.timeout.connect(self._mask_refresh_now)
             self._mask_timer = t
         t.start(int(delay))
+
+    def _on_capture_failed(self, msg):
+        text = "这一步截图失败：%s" % (msg or "未知错误")
+        self.statusBar().showMessage(text, 8000)
+        try:
+            self.overlay.flash()
+        except Exception:
+            pass
 
     def _on_step(self, info):
         g = self.engine.guide

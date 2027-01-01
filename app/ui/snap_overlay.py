@@ -1183,9 +1183,13 @@ class SnapOverlay(QWidget):
     def _do_save(self):
         img = self._bake()
         if img is None:
-            self.close()
+            # 选区无效时不要悄悄关掉，否则用户以为已经保存
+            self.bar.set_info("没有可保存的选区，请重新框选")
             return
         rec = self._persist(img)
+        if not rec or not rec.get("id"):
+            self.bar.set_info("保存失败：截图没有写入抓拍库")
+            return
         self.finished_ok.emit(rec)
         self.close()
 
@@ -1193,11 +1197,28 @@ class SnapOverlay(QWidget):
         img = self._bake()
         if img is None:
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "另存为图片", time.strftime("截图_%Y%m%d_%H%M%S.png"),
-            "PNG 图片 (*.png);;JPEG 图片 (*.jpg)")
+        dlg = QFileDialog(self, "另存为图片")
+        dlg.setAcceptMode(QFileDialog.AcceptSave)
+        dlg.setNameFilters(["PNG 图片 (*.png)", "JPEG 图片 (*.jpg)"])
+        dlg.selectFile(time.strftime("截图_%Y%m%d_%H%M%S"))
+        dlg.setDefaultSuffix("png")
+
+        def _suffix_for_filter(filt):
+            dlg.setDefaultSuffix("jpg" if "JPEG" in (filt or "") else "png")
+
+        dlg.filterSelected.connect(_suffix_for_filter)
+        if dlg.exec() != QFileDialog.Accepted:
+            return
+        files = dlg.selectedFiles()
+        path = files[0] if files else ""
+        selected = dlg.selectedNameFilter()
         if not path:
             return
+        # 默认文件名不带后缀，后缀跟当前筛选走：选了 JPEG 就存 .jpg，
+        # 避免对话框仍沿用 .png 却按扩展名写成 PNG。
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in (".png", ".jpg", ".jpeg"):
+            path += ".jpg" if "JPEG" in (selected or "") else ".png"
         try:
             if path.lower().endswith((".jpg", ".jpeg")):
                 # v2.12：4:4:4 不做色度二次采样，红色细线/小字不会拖出彩边；

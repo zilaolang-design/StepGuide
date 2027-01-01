@@ -12,10 +12,10 @@ import os
 
 from PySide6.QtCore import QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout,
-                               QInputDialog, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMenu, QMessageBox,
-                               QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QListWidget, QListWidgetItem, QMenu,
+                               QMessageBox, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from ..core import snaplib
 from . import icons, pixmap_util
@@ -118,7 +118,17 @@ class SnapPage(QWidget):
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._menu)
         self.grid.itemDoubleClicked.connect(self._open_item)
-        lay.addWidget(self.grid, 1)
+        self.lbl_empty = QLabel(
+            "还没有截图。\n点右上角「开始截图」，框选后保存进抓拍库，或另存为图片。")
+        self.lbl_empty.setObjectName("Hint")
+        self.lbl_empty.setAlignment(Qt.AlignCenter)
+        self.lbl_empty.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.lbl_empty.setWordWrap(True)
+        grid_box = QVBoxLayout()
+        grid_box.setContentsMargins(0, 0, 0, 0)
+        grid_box.addWidget(self.lbl_empty)
+        grid_box.addWidget(self.grid, 1)
+        lay.addLayout(grid_box, 1)
 
         hint = QLabel("双击查看大图 · 右键改名 / 复制 / 删除 · 抓拍来自托盘截图、"
                       "全局快捷键或录屏中的抓拍，全部存在这里")
@@ -130,6 +140,16 @@ class SnapPage(QWidget):
         snaps = snaplib.list_snaps(self.ed_search.text())
         total = snaplib.fmt_size(snaplib.total_size())
         self.lbl_stat.setText("共 %d 张 · 占用 %s" % (len(snaps), total))
+        searching = bool(self.ed_search.text().strip())
+        if not snaps:
+            self.lbl_empty.setText(
+                "没有找到匹配的截图。" if searching else
+                "还没有截图。\n点右上角「开始截图」，框选后保存进抓拍库，或另存为图片。")
+            self.lbl_empty.show()
+            self.grid.hide()
+        else:
+            self.lbl_empty.hide()
+            self.grid.show()
         for rec in snaps:
             item = QListWidgetItem(rec.get("title") or "未命名截图")
             item.setData(Qt.UserRole, rec.get("id"))
@@ -174,6 +194,7 @@ class SnapPage(QWidget):
         menu = QMenu(self)
         menu.addAction("查看大图", lambda: self._open_item(item))
         menu.addAction("复制到剪贴板", lambda: self._copy(rec))
+        menu.addAction("另存为图片…", lambda: self._export(rec))
         menu.addAction("重命名…", lambda: self._rename(rec))
         menu.addSeparator()
         menu.addAction("打开所在文件夹", lambda: QDesktopServices.openUrl(
@@ -190,6 +211,61 @@ class SnapPage(QWidget):
         from PySide6.QtWidgets import QApplication
         QApplication.clipboard().setImage(im)
         self.message.emit("已复制「%s」到剪贴板。" % (rec.get("title") or ""))
+
+    def _export(self, rec):
+        """把库里的截图另存到用户选的位置。PNG 直接复制原文件，不二次压缩。"""
+        if not rec:
+            return
+        src = rec.get("path") or ""
+        if not src or not os.path.isfile(src):
+            self.message.emit("另存失败：找不到这张截图的文件。")
+            return
+        dlg = QFileDialog(self, "另存为图片")
+        dlg.setAcceptMode(QFileDialog.AcceptSave)
+        dlg.setNameFilters(["PNG 图片 (*.png)", "JPEG 图片 (*.jpg)"])
+        base = (rec.get("title") or "截图").strip() or "截图"
+        for ch in '\\/:*?"<>|':
+            base = base.replace(ch, "_")
+        dlg.selectFile(base)
+        dlg.setDefaultSuffix("png")
+        dlg.filterSelected.connect(
+            lambda filt: dlg.setDefaultSuffix(
+                "jpg" if "JPEG" in (filt or "") else "png"))
+        if dlg.exec() != QFileDialog.Accepted:
+            return
+        files = dlg.selectedFiles()
+        path = files[0] if files else ""
+        if not path:
+            return
+        selected = dlg.selectedNameFilter() or ""
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in (".png", ".jpg", ".jpeg"):
+            path += ".jpg" if "JPEG" in selected else ".png"
+            ext = os.path.splitext(path)[1].lower()
+        try:
+            if ext in (".jpg", ".jpeg"):
+                from PIL import Image
+                img = Image.open(src)
+                img.load()
+                if img.mode == "RGBA":
+                    bg = Image.new("RGB", img.size, (255, 255, 255))
+                    bg.paste(img, mask=img.getchannel("A"))
+                    img = bg
+                elif img.mode != "RGB":
+                    img = img.convert("RGB")
+                img.save(path, "JPEG", quality=92, subsampling=0, optimize=True)
+            else:
+                import shutil
+                shutil.copyfile(src, path)
+        except Exception as exc:
+            self.message.emit("另存失败：%s" % exc)
+            return
+        try:
+            from PIL import Image
+            w, h = Image.open(path).size
+        except Exception:
+            w, h = rec.get("w") or 0, rec.get("h") or 0
+        self.message.emit("已另存为 %s（%d × %d）" % (path, w, h))
 
     def _rename(self, rec):
         if not rec:

@@ -230,25 +230,54 @@ def _dxgi_init():
             return None
 
 
+def _dxgi_release(cam):
+    """尽力释放 dxcam 相机，避免启动失败或相机已失效后泄漏 GPU 资源。"""
+    if cam is None:
+        return
+    try:
+        if getattr(cam, "is_capturing", False):
+            cam.stop()
+    except Exception:
+        pass
+    try:
+        cam.release()
+    except Exception:
+        pass
+
+
 def _dxgi_camera(state, info, region):
-    """取/建某 DXGI 输出的相机；region 是相对该输出的 (l,t,r,b)。"""
+    """取/建某 DXGI 输出的相机；region 是相对该输出的 (l,t,r,b)。
+
+    区域变化时不原地改 cam.region（捕获线程仍在读它，可能吐出旧尺寸/旧缓冲），
+    而是 stop()（dxcam 会 join 捕获线程并清空旧帧缓冲）再 start(region=新区域)。
+    dxcam 0.3 对同一 device/output/backend 返回同一个相机实例，release 后再
+    create 会新建并固定等待约 100ms，所以区域变化时复用相机，不释放重建。
+    """
     key = (info["device"], info["output"])
+    region = tuple(region)
     cam = state["cams"].get(key)
     try:
-        if cam is None or getattr(cam, "is_released", False):
+        if cam is not None and getattr(cam, "is_released", False):
+            # 已释放的实例不能再用；dxcam 工厂会在下次 create 时丢弃它
+            state["cams"].pop(key, None)
+            cam = None
+        if cam is None:
             cam = state["dxcam"].create(
                 device_idx=info["device"], output_idx=info["output"],
                 region=region, output_color="RGB", max_buffer_len=2,
                 processor_backend="numpy")
+        if tuple(getattr(cam, "region", ()) or ()) != region:
+            # 新建时若工厂返回了别处留下的同输出实例，它的区域可能不是请求的区域
+            if cam.is_capturing:
+                cam.stop()
+            cam.start(region=region)
+        elif not cam.is_capturing:
             cam.start()
-            state["cams"][key] = cam
-        else:
-            if tuple(cam.region) != tuple(region):
-                cam.region = region
-            if not cam.is_capturing:
-                cam.start()
+        state["cams"][key] = cam
         return cam
     except Exception:
+        _dxgi_release(cam)
+        state["cams"].pop(key, None)
         return None
 
 
@@ -327,10 +356,17 @@ def _print_window(hwnd):
     hdc_screen = _user32.GetDC(0)
     if not hdc_screen:
         return None
-    hdc_mem = _gdi32.CreateCompatibleDC(hdc_screen)
-    hbm = _gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
-    old = _gdi32.SelectObject(hdc_mem, hbm)
+    hdc_mem = None
+    hbm = None
+    old_obj = None
     try:
+        hdc_mem = _gdi32.CreateCompatibleDC(hdc_screen)
+        if not hdc_mem:
+            return None
+        hbm = _gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
+        if not hbm:
+            return None
+        old_obj = _gdi32.SelectObject(hdc_mem, hbm)
         if not _user32.PrintWindow(hwnd, hdc_mem, 2):
             return None
         bi = BITMAPINFO()
@@ -349,10 +385,19 @@ def _print_window(hwnd):
     except Exception:
         return None
     finally:
+        # 逐步释放：前一步失败不影响后面的释放，避免 GDI 句柄泄漏
+        try:
+            if hdc_mem and old_obj:
+                _gdi32.SelectObject(hdc_mem, old_obj)
+        except Exception:
+            pass
+        try:
+            if hbm:
+                _gdi32.DeleteObject(hbm)
+        except Exception:
+            pass
         try:
             if hdc_mem:
-                _gdi32.SelectObject(hdc_mem, old)
-                _gdi32.DeleteObject(hbm)
                 _gdi32.DeleteDC(hdc_mem)
         except Exception:
             pass
@@ -428,7 +473,12 @@ def _patch_blank_gpu(img, mon):
                 return img
         elif not _better_gpu_frame(blank_mss, candidate):
             if len(_DXGI_NO_GAIN_UNTIL) > 64:
-                _DXGI_NO_GAIN_UNTIL.clear()
+                # 先清过期项；仍过多时只丢最早写入的一批，保留仍有效的跳过记录
+                now = time.monotonic()
+                for k in [k for k, t in _DXGI_NO_GAIN_UNTIL.items() if t <= now]:
+                    _DXGI_NO_GAIN_UNTIL.pop(k, None)
+                while len(_DXGI_NO_GAIN_UNTIL) > 32:
+                    _DXGI_NO_GAIN_UNTIL.pop(next(iter(_DXGI_NO_GAIN_UNTIL)))
             _DXGI_NO_GAIN_UNTIL[skip_key] = time.monotonic() + _DXGI_NO_GAIN_GAP
             return img
         else:

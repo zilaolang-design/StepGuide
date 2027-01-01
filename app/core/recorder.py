@@ -1143,7 +1143,10 @@ class ClipRecorder(QObject):
                         if img.width % 2 or img.height % 2:
                             img = img.crop((0, 0, _even(img.width),
                                             _even(img.height)))
-                        arr = np.asarray(img.convert("RGB"))
+                        # Pillow 的 convert("RGB") 即使原本就是 RGB 也会整帧复制。
+                        # np.asarray 已经会把像素拷成独立数组，这一次复制没有必要。
+                        arr = np.asarray(
+                            img if img.mode == "RGB" else img.convert("RGB"))
                         writer.push(arr)
                         pushed += 1
                         seg_frames += 1

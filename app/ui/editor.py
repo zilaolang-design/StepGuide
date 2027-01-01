@@ -16,9 +16,10 @@ import traceback
 from PIL import Image
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, QThread, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QIcon, QImage,
-                           QImageReader, QKeySequence, QPixmap)
+                           QImageReader, QKeySequence, QPainter, QPixmap)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog,
+    QStyledItemDelegate, QStyle,
     QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
@@ -93,6 +94,46 @@ class _RibbonScroll(QScrollArea):
             e.accept()
             return
         super().wheelEvent(e)
+
+
+class StepItemDelegate(QStyledItemDelegate):
+    """步骤缩略图下面显示编号和标题。
+
+    默认列表把文字画在图标右侧。左栏只有约 252px，图标宽 216px，
+    「01  步骤 1」会被挤成「0...」，看不出是哪一步。
+    """
+
+    LABEL_H = 24
+
+    def sizeHint(self, option, index):
+        return QSize(228, 158)
+
+    def paint(self, painter, option, index):
+        opt = option
+        self.initStyleOption(opt, index)
+        text = opt.text
+        icon = QIcon(opt.icon)
+        opt.text = ""
+        opt.icon = QIcon()
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
+
+        rect = option.rect.adjusted(8, 6, -8, -4)
+        icon_h = max(1, rect.height() - self.LABEL_H)
+        pm = QPixmap()
+        if not icon.isNull():
+            pm = icon.pixmap(QSize(216, 122))
+        if not pm.isNull():
+            x = rect.left() + max(0, (rect.width() - pm.width()) // 2)
+            y = rect.top() + max(0, (icon_h - pm.height()) // 2)
+            painter.drawPixmap(x, y, pm)
+        painter.save()
+        painter.setPen(option.palette.color(option.palette.ColorRole.Text))
+        label_rect = rect.adjusted(0, icon_h, 0, 0)
+        elided = option.fontMetrics.elidedText(text, Qt.ElideRight, label_rect.width())
+        painter.drawText(label_rect, Qt.AlignHCenter | Qt.AlignVCenter, elided)
+        painter.restore()
 
 
 class StepList(QListWidget):
@@ -713,6 +754,7 @@ class StepEditor(QMainWindow):
         self.list = StepList()
         self.list.setObjectName("GuideList")
         self.list.setIconSize(QSize(216, 122))
+        self.list.setItemDelegate(StepItemDelegate(self.list))
         self.list.setSpacing(0)
         # 拖动换顺序 + Shift/Ctrl 多选
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -1840,7 +1882,8 @@ class StepEditor(QMainWindow):
             pm = self._pixmap_for(st)
             if not pm.isNull():
                 item.setIcon(QIcon(pm))
-            item.setSizeHint(QSize(240, 150))
+            item.setSizeHint(QSize(228, 158))
+            item.setToolTip(self._label(st))
             # 记住「这一行对应 reload 时 guide.steps 里的第几个」，
             # 拖动排序后靠它把视觉顺序翻译回数据顺序
             item.setData(Qt.UserRole, i)

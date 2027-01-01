@@ -40,6 +40,7 @@ N4 单帧（截图 / 抓拍）允许 0.2s 的隐藏代价；连续录屏不能�
        后来出现的新内容。
 """
 import ctypes
+import threading
 import time
 
 from PIL import Image, ImageChops, ImageStat
@@ -76,6 +77,14 @@ class BarMask:
         self.stale = False               # 底片过时了（接缝对不上）→ 交给 UI 层重标定
         self.calibrated = False
         self._seam_detail = (0, 0, [])   # (通过边数, 非空边数, 各边均值差)
+        # 录制线程 apply / 主线程 calibrate(heal)、clear 可能并发，保护底片状态。
+        # 只在读写状态时短暂持有；calibrate 隐藏窗口、抓屏、processEvents 的
+        # 慢过程不持锁，否则录制线程的 apply 会被卡住，且 processEvents 期间
+        # 若有代码等待录制线程就可能死锁。
+        self._lock = threading.RLock()
+        # 每次 clear / 换屏失效 / 开始新一轮标定都会 +1；标定结束提交结果前
+        # 若代号已变，说明期间被清掉或被更新的一轮标定取代，丢弃本次结果。
+        self._calib_gen = 0
 
     # ---------------- 绑定 ----------------
     def bind(self, *wins):
@@ -124,15 +133,22 @@ class BarMask:
 
     def set_frame_monitor(self, mon):
         """告诉 mask 之后的帧来自哪块屏（尺寸变了会自动要求重新标定）。"""
+        self._set_frame_monitor(mon, invalidate=True)
+
+    def _set_frame_monitor(self, mon, invalidate=True):
         if not mon:
             return
-        if self._mon is None or (int(mon.get("width") or 0),
-                                 int(mon.get("height") or 0)) != \
-                (int(self._mon.get("width") or 0), int(self._mon.get("height") or 0)):
-            self.calibrated = False
-            self._patch = None
-        self._mon = dict(mon)
-        self._mons_cache = None              # 显示器拓扑可能变了，重取
+        with self._lock:
+            if self._mon is None or (int(mon.get("width") or 0),
+                                     int(mon.get("height") or 0)) != \
+                    (int(self._mon.get("width") or 0), int(self._mon.get("height") or 0)):
+                self.calibrated = False
+                self._patch = None
+                if invalidate:
+                    # 外部换屏：让正在进行的标定结果作废
+                    self._calib_gen += 1
+            self._mon = dict(mon)
+            self._mons_cache = None          # 显示器拓扑可能变了，重取
 
     def covers(self) -> bool:
         """工具条是否已经被可靠地"擦"掉了（等价于：标定成功且未失效）。"""
@@ -245,19 +261,51 @@ class BarMask:
         最后隐藏工具条抓一张 P 存成 patch（内容必须是没有工具条的桌面）。
         必须在 Qt 主线程调用（要 hide/show 窗口）。返回是否标定成功。
         """
-        self.calibrated = False
-        self._patch = None
-        self.last_error = ""
-        self.seam_fails = 0
+        with self._lock:
+            self._calib_gen += 1
+            gen = self._calib_gen
+            # 与旧行为一致：一开始就作废旧底片，标定期间 apply 不贴
+            self.calibrated = False
+            self._patch = None
+            self.last_error = ""
+            self.seam_fails = 0
+        try:
+            result = self._calibrate_measure(mon, attempts)
+        except Exception:
+            # 异常照旧向上抛；本轮若仍是最新的，保持"未标定"
+            with self._lock:
+                if gen == self._calib_gen:
+                    self.calibrated = False
+                    self._patch = None
+            raise
+        with self._lock:
+            if gen != self._calib_gen:
+                # 期间被 clear / 换屏 / 新一轮标定取代：不覆盖更新的状态
+                return False
+            if result is None:
+                self.calibrated = False
+                self._patch = None
+                return False
+            self._box, self._inner, self._patch, self._frame_size = result
+            self.seam_fails = 0
+            self.calibrated = True
+            return True
+
+    def _calibrate_measure(self, mon, attempts):
+        """calibrate 的测量部分：隐藏/显示窗口、抓屏，耗时且会 processEvents。
+
+        不持有 _lock，也不改已发布的底片状态；成功返回
+        (_box, _inner, _patch, _frame_size)，失败返回 None。
+        """
         if not self.enabled:
             self.last_error = "遮盖已关闭"
-            return False
+            return None
         if mon:
-            self.set_frame_monitor(mon)
+            self._set_frame_monitor(mon, invalidate=False)
         wins = [w for w in self._wins if self._visible(w)]
         if not wins:
             self.last_error = "工具条不可见，无需遮盖"
-            return False
+            return None
 
         plate = None
         box = None
@@ -286,7 +334,7 @@ class BarMask:
             plate = self._grab_with_hidden(mon)
             if plate is None:
                 self.last_error = "抓不到屏幕"
-                return False
+                return None
             rects = rects_by_size.get((plate.width, plate.height), [])
             if not rects:
                 # Qt 几何对**任何候选帧空间**都量不出窗口（离屏/无 screen 信息的
@@ -298,7 +346,7 @@ class BarMask:
                     # **不许**再问 diff（真桌面上 diff 必被无关窗口的重绘污染，
                     # 糊一块垃圾 patch 出来就是伪影，见 N2）。
                     self.last_error = "工具条不在这一块屏上"
-                    return False
+                    return None
                 else:
                     self.last_error = "帧空间未知（%dx%d），交给 diff 兜底" % (
                         plate.width, plate.height)
@@ -320,7 +368,7 @@ class BarMask:
         else:
             box = self._measure_by_diff(wins, mon, plate, attempts)
         if not box:
-            return False
+            return None
         x0, y0, x1, y1 = box
         # 外扩一圈：patch 里留出真实桌面内容做接缝校验
         px, py = self.pad_x, self.pad_y
@@ -330,13 +378,11 @@ class BarMask:
         by1 = min(plate.height, y1 + py)
         if bx1 - bx0 < 4 or by1 - by0 < 4:
             self.last_error = "工具条不在这一块屏上"
-            return False
-        self._box = (bx0, by0, bx1, by1)
-        self._inner = (x0 - bx0, y0 - by0, x1 - x0, y1 - y0)
-        self._patch = plate.crop(self._box).convert("RGB")
-        self._frame_size = plate.size
-        self.calibrated = True
-        return True
+            return None
+        box_p = (bx0, by0, bx1, by1)
+        inner = (x0 - bx0, y0 - by0, x1 - x0, y1 - y0)
+        patch = plate.crop(box_p).convert("RGB")
+        return box_p, inner, patch, plate.size
 
     def _measure_by_diff(self, wins, mon, plate, attempts):
         """兜底：靠"隐藏/显示"两次抓屏的差异量位置（分块过滤 + 多次取交集）。
@@ -444,21 +490,22 @@ class BarMask:
         黑块比工具条本身更糟：既挡内容，又像画坏了。凡是尺寸对得上、那块又
         确实是黑的，就用底片盖回去。
         """
-        if img is None or not self.enabled or self._patch is None:
+        with self._lock:
+            if img is None or not self.enabled or self._patch is None:
+                return img
+            if self._frame_size is None or (img.width, img.height) != self._frame_size:
+                return img
+            box = self._inner_box()
+            if not box or not _looks_black(img, box):
+                return img
+            try:
+                dx, dy, dw, dh = self._inner
+                x0, y0 = self._box[0], self._box[1]
+                piece = self._patch.crop((dx, dy, dx + dw, dy + dh))
+                img.paste(piece, (x0 + dx, y0 + dy))
+            except Exception as exc:
+                self.last_error = str(exc)
             return img
-        if self._frame_size is None or (img.width, img.height) != self._frame_size:
-            return img
-        box = self._inner_box()
-        if not box or not _looks_black(img, box):
-            return img
-        try:
-            dx, dy, dw, dh = self._inner
-            x0, y0 = self._box[0], self._box[1]
-            piece = self._patch.crop((dx, dy, dx + dw, dy + dh))
-            img.paste(piece, (x0 + dx, y0 + dy))
-        except Exception as exc:
-            self.last_error = str(exc)
-        return img
 
     def apply(self, img):
         """把工具条那块用"没有工具条的桌面"盖回去；不确定就原样返回。
@@ -471,31 +518,32 @@ class BarMask:
         （黑块比原样露出工具条难看得多，还挡住底下的内容）。此时贴一块略旧的
         桌面，最多是内容停了一帧，不会有人注意到。
         """
-        if not self.enabled or not self.calibrated or self._patch is None:
+        with self._lock:
+            if not self.enabled or not self.calibrated or self._patch is None:
+                return img
+            if self._frame_size is None or (img.width, img.height) != self._frame_size:
+                # 帧尺寸和标定时不一样（换屏 / 改分辨率）：不再瞎贴
+                self.seam_fails += 1
+                self.stale = True
+                return img
+            box = self._inner_box()
+            if box is None:                 # 标定数据不全：宁可不贴
+                self.stale = True
+                return img
+            if not self._seam_ok(img):
+                self.seam_fails += 1
+                self.stale = True
+                if not (box and _looks_black(img, box)):
+                    return img          # 桌面真变了：按 N2 原样返回
+                # 否则是"排除捕获"留下的黑块 → 继续往下贴底片
+            self.seam_fails = 0
+            try:
+                dx, dy, dw, dh = self._inner
+                piece = self._patch.crop((dx, dy, dx + dw, dy + dh))
+                img.paste(piece, (box[0], box[1]))
+            except Exception as exc:
+                self.last_error = str(exc)
             return img
-        if self._frame_size is None or (img.width, img.height) != self._frame_size:
-            # 帧尺寸和标定时不一样（换屏 / 改分辨率）：不再瞎贴
-            self.seam_fails += 1
-            self.stale = True
-            return img
-        box = self._inner_box()
-        if box is None:                 # 标定数据不全：宁可不贴
-            self.stale = True
-            return img
-        if not self._seam_ok(img):
-            self.seam_fails += 1
-            self.stale = True
-            if not (box and _looks_black(img, box)):
-                return img          # 桌面真变了：按 N2 原样返回
-            # 否则是"排除捕获"留下的黑块 → 继续往下贴底片
-        self.seam_fails = 0
-        try:
-            dx, dy, dw, dh = self._inner
-            piece = self._patch.crop((dx, dy, dx + dw, dy + dh))
-            img.paste(piece, (box[0], box[1]))
-        except Exception as exc:
-            self.last_error = str(exc)
-        return img
 
     def _seam_ok(self, img) -> bool:
         """接缝校验：patch 里工具条**以外**的那圈，和当前帧同位置是否还一致。
@@ -520,10 +568,7 @@ class BarMask:
             for r in rings:
                 if r[2] - r[0] < 1 or r[3] - r[1] < 1:
                     continue
-                a = crop.crop(r)
-                b = self._patch.crop(r)
-                st = ImageStat.Stat(ImageChops.difference(a, b))
-                diffs.append(sum(st.mean) / max(1, len(st.mean)))
+                diffs.append(_ring_diff_mean(crop, self._patch, r))
             total = len(diffs)
             good = sum(1 for d in diffs if d <= _SEAM_TOL)
             self._seam_detail = (good, total, diffs)
@@ -575,13 +620,15 @@ class BarMask:
         return img
 
     def clear(self):
-        self._patch = None
-        self.calibrated = False
-        self._frame_size = None
-        self._box = None
-        self._inner = None
-        self.seam_fails = 0
-        self._seam_detail = (0, 0, [])
+        with self._lock:
+            self._calib_gen += 1
+            self._patch = None
+            self.calibrated = False
+            self._frame_size = None
+            self._box = None
+            self._inner = None
+            self.seam_fails = 0
+            self._seam_detail = (0, 0, [])
 
     # ---------------- 内部 ----------------
     @staticmethod
@@ -602,6 +649,22 @@ class BarMask:
             "seam": self._seam_detail,
             "error": self.last_error,
         }
+
+
+def _ring_diff_mean(crop, patch, r):
+    """接缝带平均通道差。优先 numpy（录制热路径）；失败回退 ImageStat。"""
+    try:
+        import numpy as np
+        a = np.asarray(crop.crop(r), dtype=np.int16)
+        b = np.asarray(patch.crop(r), dtype=np.int16)
+        if a.size == 0 or a.shape != b.shape:
+            return 999.0
+        return float(np.mean(np.abs(a - b)))
+    except Exception:
+        a = crop.crop(r)
+        b = patch.crop(r)
+        st = ImageStat.Stat(ImageChops.difference(a, b))
+        return sum(st.mean) / max(1, len(st.mean))
 
 
 def _flush():
@@ -690,12 +753,18 @@ def _same_image(a, b, tol=0.02) -> bool:
             h = max(1, int(sa.height * 240 / sa.width))
             sa = sa.resize((240, h), Image.NEAREST)
             sb = sb.resize((240, h), Image.NEAREST)
-        pa, pb = list(sa.tobytes()), list(sb.tobytes())
+        pa, pb = sa.tobytes(), sb.tobytes()
         n = len(pa)
-        if n == 0:
+        if n == 0 or n != len(pb):
             return False
-        bad = sum(1 for i in range(0, n, 3) if abs(pa[i] - pb[i]) > 12)
-        return bad <= tol * (n / 3.0)
+        # 只比 R 通道（与旧实现 range(0,n,3) 一致）；memoryview 避免 list() 爆内存
+        va, vb = memoryview(pa), memoryview(pb)
+        bad = 0
+        pixels = n // 3
+        for i in range(0, n, 3):
+            if abs(va[i] - vb[i]) > 12:
+                bad += 1
+        return bad <= tol * float(pixels)
     except Exception:
         return False
 
